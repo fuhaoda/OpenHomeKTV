@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 import argparse, json, locale, os, sys, shutil, math, signal
-import threading, time, traceback
+import threading, time
 from functools import wraps
 
 import psutil, tempfile
@@ -19,7 +19,7 @@ from lib.vlcclient import get_default_vlc_path, PlaybackError
 from lib.media import media_title
 from lib.names import normalize_user_name, UserNameError
 from lib.events import (
-	broadcast, flash, ip2websock, register_client, send_client, unregister_client,
+	broadcast, flash, flush_client, ip2websock, register_client, send_client, unregister_client,
 )
 
 try:
@@ -29,6 +29,7 @@ except ImportError:
 
 app = Flask(__name__)
 app.config['TEMPLATES_AUTO_RELOAD'] = True	##DEBUG
+app.config['SOCK_SERVER_OPTIONS'] = {'ping_interval': 25}
 app.secret_key = os.urandom(24)
 K = args = None
 sock = Sock(app)
@@ -76,6 +77,11 @@ def ws_init(sock):
 	client_ip = request.remote_addr or ''
 	client_id = register_client(sock, client_ip)
 	try:
+		transport = request.environ.get('werkzeug.socket')
+		if transport is not None and app.config['SOCK_SERVER_OPTIONS'].get('ping_interval'):
+			# SimpleWebSocket waits for readability with its ping selector. The
+			# socket timeout bounds writes without expiring an idle browser.
+			transport.settimeout(2)
 		if K is not None:
 			with K.state_lock:
 				queue_snapshot = [dict(item) for item in K.queue]
@@ -83,11 +89,10 @@ def ws_init(sock):
 			status = get_nowplaying_snapshot()
 			if status:
 				send_client(client_id, {'type': 'nowplaying', 'data': status})
-		while sock.connected:
-			cmd = sock.receive()
-			if cmd is None:
-				break
-			wscmd(client_ip, cmd)
+		while sock.connected and flush_client(client_id):
+			cmd = sock.receive(timeout=0.25)
+			if cmd is not None:
+				wscmd(client_ip, cmd)
 	except ConnectionClosed:
 		logging.debug("Browser disconnected: %s", client_id)
 	except Exception:
@@ -112,15 +117,16 @@ def status_thread():
 		K.event_dirty.wait(1)
 		K.event_dirty.clear()
 		try:
-			status = get_nowplaying_snapshot()
 			with K.state_lock:
 				queue_snapshot = [dict(item) for item in K.queue]
-			if status and status != cached_status:
-				broadcast({'type': 'nowplaying', 'data': status})
-				cached_status = status
 			if queue_snapshot != cached_queue:
 				broadcast({'type': 'queue', 'data': queue_snapshot})
 				cached_queue = queue_snapshot
+			K.get_state()
+			status = get_nowplaying_snapshot()
+			if status and status != cached_status:
+				broadcast({'type': 'nowplaying', 'data': status})
+				cached_status = status
 		except Exception:
 			# One transient player response must not stop every phone's updates.
 			logging.exception("Unable to publish player status")
@@ -141,6 +147,14 @@ def preprocessor():
 			if client_lang is not None:
 				break
 	request.client_lang = find_language(client_lang or os.lang)
+
+
+@app.after_request
+def prevent_caching_browser_state(response):
+	if request.endpoint in {'root', 'home', 'f_home', 'queue', 'f_queue', 'browse', 'f_browse',
+	                        'info', 'f_info', 'nowplaying', 'get_queue', 'next_audio_track'}:
+		response.headers['Cache-Control'] = 'no-store'
+	return response
 
 
 def filename_from_path(file_path, strip_suffix = True):
@@ -166,11 +180,7 @@ app.jinja_env.globals.update(filename_from_path=filename_from_path, url_escape=q
 
 def get_player_template_context(client_lang):
 	with K.state_lock:
-		generation = (K.now_playing_filename, getattr(K.vlcclient, 'playback_generation', None))
-	s = K.get_state()
-	with K.state_lock:
-		if K.switchingSong or generation != (K.now_playing_filename, getattr(K.vlcclient, 'playback_generation', None)):
-			s = {'volume': K.volume, 'time': 0, 'length': 0, 'audiodelay': K.audio_delay, 'rate': K.play_speed}
+		s = K.get_cached_state()
 		return {
 			"getString1": lambda ii: getString1(client_lang, ii),
 			"show_transpose": True,
@@ -187,12 +197,10 @@ def get_player_template_context(client_lang):
 
 
 def get_nowplaying_snapshot():
+	if K is None:
+		return {}
 	with K.state_lock:
-		generation = (K.now_playing_filename, getattr(K.vlcclient, 'playback_generation', None))
-	s = K.get_state()
-	with K.state_lock:
-		if K.switchingSong or generation != (K.now_playing_filename, getattr(K.vlcclient, 'playback_generation', None)):
-			return {}
+		s = K.get_cached_state()
 		next_song = K.queue[0]["title"] if K.queue else None
 		next_user = K.queue[0]["user"] if K.queue else None
 		rc = {
@@ -210,6 +218,7 @@ def get_nowplaying_snapshot():
 			"play_speed": s['rate'],
 			"audio_track_index": K.audio_track_index,
 			"audio_track_total": K.audio_track_total,
+			"switching_song": K.switchingSong,
 		}
 		if K.has_subtitle:
 			rc['subtitle_delay'] = s['subtitledelay']
@@ -232,14 +241,10 @@ def f_home():
 
 @app.route("/nowplaying")
 def nowplaying(return_json=True):
-	try:
-		rc = get_nowplaying_snapshot()
-		if not rc:
-			return "" if return_json else {}
-		return json.dumps(rc) if return_json else rc
-	except Exception as e:
-		logging.error(f"Problem loading /nowplaying, pikaraoke may still be starting up: {e}\n{traceback.print_exc()}")
-		return "" if return_json else {}
+	status = get_nowplaying_snapshot()
+	if not return_json:
+		return status
+	return jsonify(status)
 
 
 @app.route("/get_lang_list")

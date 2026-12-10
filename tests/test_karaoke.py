@@ -790,6 +790,37 @@ class KaraokeTests(unittest.TestCase):
         self.assertEqual(result['volume'], 60)
         update_audio.assert_not_called()
 
+    def test_status_from_before_an_in_place_audio_switch_cannot_replace_new_state(self):
+        self.start()
+
+        def old_response():
+            self.k._status_revision += 1
+            self.k.player_state = {'time': 45, 'volume': 80}
+            return {'time': 42, 'volume': 10}
+
+        self.k.vlcclient.get_info_xml = old_response
+        self.assertEqual(self.k.get_state()['time'], 45)
+        self.assertEqual(self.k.get_cached_state()['volume'], 80)
+
+    def test_status_from_before_a_normal_pause_cannot_show_playing_again(self):
+        self.start()
+
+        def old_response():
+            self.assertTrue(self.k.pause())
+            return {'state': 'playing'}
+
+        self.k.vlcclient.get_info_xml = old_response
+        self.assertEqual(self.k.get_state()['state'], 'paused')
+        self.assertTrue(self.k.is_paused)
+
+    def test_nonfinite_vlc_status_does_not_publish_invalid_json_values(self):
+        self.start()
+        self.k.vlcclient.get_info_xml = lambda: {'time': float('nan'), 'length': float('inf'), 'volume': 75}
+        state = self.k.get_state()
+        self.assertEqual(state['time'], 0)
+        self.assertEqual(state['length'], 0)
+        self.assertEqual(state['volume'], 75)
+
     def test_audio_status_ignores_transitioned_or_explicitly_stale_result(self):
         self.start()
         self.k.vlcclient.playback_generation = 1

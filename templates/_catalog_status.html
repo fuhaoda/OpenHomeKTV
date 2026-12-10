@@ -1,5 +1,4 @@
 {% set is_browse = catalog_view == 'browse' %}
-{% if not is_browse or catalog_status.refreshing or not catalog_status.song_count or catalog_status.failed_roots %}
 {% set cold_scan = catalog_status.refreshing and not catalog_status.song_count %}
 <div id="catalog-status">
   {% if not is_browse %}
@@ -30,62 +29,83 @@
      onclick="if (typeof get_refresh === 'function') { event.preventDefault(); get_refresh(this.href, '{{ url_for('f_browse') }}'); }">{{ getString1(164) }}</a>
   {% if is_browse %}<a data-catalog-open href="{{ request.full_path }}" hidden>{{ getString1(239) }}</a>{% endif %}
 </div>
-{% if catalog_status.refreshing %}
 <script>
 (function () {
   const status = document.getElementById('catalog-status');
   const message = status.querySelector('[data-catalog-message]');
   const progress = status.querySelector('[data-catalog-progress]');
   const found = status.querySelector('[data-catalog-found]');
+  const state = status.querySelector('[data-catalog-state]');
+  const retry = status.querySelector('[data-catalog-retry]');
+  const totalLine = status.querySelector('[data-catalog-total-line]');
+  const total = status.querySelector('[data-catalog-total]');
+  const browseLink = status.querySelector('[data-catalog-open]');
   const inPane = typeof switch_pane === 'function';
   const sequence = inPane ? paneLoadSeq : null;
-  const hadSongs = {{ (catalog_status.song_count > 0)|tojson }};
-  const browse = {{ is_browse|tojson }};
+  const initial = {{ catalog_status|tojson }};
+  const label = {
+    cold: {{ getString1(236)|tojson }},
+    warm: {{ getString1(237)|tojson }},
+    failed: {{ getString1(238)|tojson }},
+    empty: {{ getString1(241)|tojson }}
+  };
+
   function active() { return status.isConnected && (!inPane || sequence === paneLoadSeq); }
-  function schedule() { if (active()) setTimeout(checkStatus, 1500); }
+  function schedule(delay) { if (active()) setTimeout(checkStatus, delay); }
+  function setText(element, text) {
+    if (element.textContent !== text) element.textContent = text;
+  }
+  if (browseLink && inPane) browseLink.addEventListener('click', function (event) {
+    event.preventDefault();
+    switch_pane(browseLink.href);
+  });
+
   function checkStatus() {
     if (!active()) return;
-    fetch({{ url_for('catalog_status')|tojson }})
-      .then(function (response) { return response.json(); })
+    if (document.hidden) { schedule(4000); return; }
+    const controller = new AbortController();
+    const timeout = setTimeout(function () { controller.abort(); }, 5000);
+    fetch({{ url_for('catalog_status')|tojson }}, {cache: 'no-store', signal: controller.signal})
+      .then(function (response) {
+        if (!response.ok) throw new Error('Catalog status unavailable');
+        return response.json();
+      })
       .then(function (result) {
         if (!active()) return;
-        if (result.refreshing) {
-          const value = result.songs_found.toLocaleString();
-          if (found.textContent !== value) found.textContent = value;
-          schedule();
-          return;
-        }
-        progress.hidden = true;
-        const problem = result.failed_roots || !result.song_count;
-        message.hidden = !problem;
+        const problem = !result.refreshing && (result.failed_roots || !result.song_count);
+        const cold = result.refreshing && !result.song_count;
+        message.hidden = !result.refreshing && !problem;
         message.classList.toggle('has-text-warning', !!problem);
-        status.querySelector('[data-catalog-state]').textContent = result.failed_roots ?
-          {{ getString1(238)|tojson }} : (result.song_count ? '' : {{ getString1(241)|tojson }});
-        status.querySelector('[data-catalog-retry]').hidden = !problem;
-        if (!browse) {
-          status.querySelector('[data-catalog-total]').textContent = result.song_count.toLocaleString();
-          status.querySelector('[data-catalog-total-line]').hidden = false;
-          return;
+        progress.hidden = !result.refreshing;
+        retry.hidden = !problem;
+        setText(state, result.refreshing ? (cold ? label.cold : label.warm) :
+          (result.failed_roots ? label.failed : (result.song_count ? '' : label.empty)));
+        if (result.refreshing) setText(found, result.songs_found.toLocaleString());
+        if (total) {
+          setText(total, result.song_count.toLocaleString());
+          totalLine.hidden = !!cold;
         }
-        if (!result.song_count || (result.failed_roots && hadSongs)) return;
-        const search = document.getElementById('browse-search-input');
-        const link = status.querySelector('[data-catalog-open]');
-        if (hadSongs || (search && (document.activeElement === search || search.value !== search.defaultValue))) {
-          link.hidden = false;
-          if (inPane) link.addEventListener('click', function (event) {
-            event.preventDefault();
-            switch_pane(link.href);
-          });
-        } else if (inPane) {
-          switch_pane(link.href);
-        } else {
-          location.reload();
+
+        const catalogChanged = initial.song_count !== result.song_count ||
+          (result.song_count && initial.scanned_at !== result.scanned_at);
+        if (browseLink && !result.refreshing && catalogChanged) {
+          const search = document.getElementById('browse-search-input');
+          const editingSearch = search && (document.activeElement === search || search.value !== search.defaultValue);
+          if (!initial.song_count && !editingSearch && browseLink.hidden) {
+            if (inPane) switch_pane(browseLink.href);
+            else location.reload();
+            return;
+          }
+          browseLink.hidden = false;
+        } else if (browseLink) {
+          browseLink.hidden = true;
         }
+        schedule(result.refreshing ? 1500 : 4000);
       })
-      .catch(schedule);
+      .catch(function () { schedule(4000); })
+      .finally(function () { clearTimeout(timeout); });
   }
-  schedule();
+
+  checkStatus();
 })();
 </script>
-{% endif %}
-{% endif %}

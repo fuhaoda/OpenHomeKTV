@@ -5,12 +5,13 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from werkzeug.test import Client
 from werkzeug.wrappers import Response
 
 import app as application
+import pygame
 from karaoke import Karaoke
 from lib.get_platform import set_language
 from lib.media import iter_media_files
@@ -263,6 +264,42 @@ class ApplicationTests(unittest.TestCase):
             self.assertFalse(status['refreshing'])
             self.assertEqual(status['song_count'], 5)
 
+    def test_idle_catalog_pages_can_observe_a_scan_started_in_another_tab(self):
+        for cached_count in (5, 0):
+            if not cached_count:
+                self.library.initialize_catalog(cache_dir=self.root / '.fresh-cache')
+            for route in ('/home', '/f_home', '/info', '/f_info', '/browse', '/f_browse'):
+                with self.subTest(route=route, cached_count=cached_count):
+                    markup = self.client.get(route).data
+                    self.assertIn(b'data-catalog-progress hidden', markup)
+                    self.assertIn(b'fetch("/catalog_status"', markup)
+
+    def test_desktop_splash_shows_progress_then_catalog_total(self):
+        self.library.initialize_catalog(cache_dir=self.root / '.fresh-cache')
+        self.library.hide_splash_screen = False
+        self.library.hide_ip = True
+        self.library.screen = pygame.Surface((800, 450))
+        self.library.logo = pygame.Surface((10, 10))
+        text = pygame.Surface((10, 10))
+        with patch.object(self.library, 'render_font', return_value=(text, text.get_rect())) as render:
+            self.library.catalog_refreshing = True
+            for count in (1, 2):
+                render.reset_mock()
+                self.library._record_catalog_progress(count)
+                self.library.render_splash_screen()
+                labels = [call.args[1] for call in render.call_args_list]
+                self.assertIn('Scanning the song library. Please wait…', labels)
+                self.assertIn(f'Songs found so far: {count}', labels)
+                self.assertNotIn('Total number of songs: 0', labels)
+
+            render.reset_mock()
+            self.library.get_available_songs()
+            self.library.catalog_refreshing = False
+            self.library.render_splash_screen()
+            labels = [call.args[1] for call in render.call_args_list]
+            self.assertIn('Total number of songs: 5', labels)
+            self.assertNotIn('Scanning the song library. Please wait…', labels)
+
     def test_saved_empty_catalog_retries_at_startup_then_shows_manual_rescan(self):
         empty = self.root / 'empty'
         empty.mkdir()
@@ -324,15 +361,52 @@ class ApplicationTests(unittest.TestCase):
         with patch.object(application, 'broadcast') as broadcast:
             with self.assertRaises(StopLoop):
                 application.status_thread()
-        broadcast.assert_called_once_with({'type': 'queue', 'data': []})
+        broadcast.assert_any_call({'type': 'queue', 'data': []})
+        self.assertEqual(broadcast.call_args.args[0]['data']['switching_song'], True)
 
-    def test_snapshot_discards_status_from_before_a_same_file_reload(self):
-        self.library.vlcclient = SimpleNamespace(playback_generation=1)
-        def old_status():
-            self.library.vlcclient.playback_generation = 2
-            return {'time': 99, 'length': 100, 'volume': 1}
-        with patch.object(self.library, 'get_state', side_effect=old_status):
-            self.assertEqual(application.get_nowplaying_snapshot(), {})
+    def test_page_and_playback_snapshot_are_available_during_audio_switch(self):
+        self.library.switchingSong = True
+        self.library.now_playing = '北京欢迎你'
+        self.library.player_state = {'time': 25, 'length': 180, 'volume': 75}
+        with patch.object(self.library, 'get_state', side_effect=AssertionError('Only the status worker polls VLC')):
+            for path in ('/', '/home', '/f_home'):
+                page = self.client.get(path)
+                self.assertEqual(page.status_code, 200)
+                self.assertEqual(page.headers['Cache-Control'], 'no-store')
+            response = self.client.get('/nowplaying')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.json['now_playing'], '北京欢迎你')
+        self.assertEqual(response.json['seektrack_value'], 25)
+        self.assertTrue(response.json['switching_song'])
+
+    def test_browser_refresh_does_not_wait_for_a_stalled_vlc_status_read(self):
+        polling = threading.Event()
+        release = threading.Event()
+
+        def blocked_status():
+            polling.set()
+            release.wait(2)
+            return {'time': 5, 'length': 180, 'state': 'playing'}
+
+        status_read = Mock(side_effect=blocked_status)
+        self.library.now_playing = '北京欢迎你'
+        self.library.vlcclient = SimpleNamespace(is_running=lambda: True, is_transposing=False,
+                                                 playback_generation=1, get_info_xml=status_read,
+                                                 get_audio_track_info=lambda *_: (1, [1, 2], 'xml'))
+        worker = threading.Thread(target=self.library.get_state)
+        worker.start()
+        try:
+            self.assertTrue(polling.wait(1))
+            self.assertEqual(self.client.get('/').status_code, 200)
+            self.assertEqual(self.client.get('/f_home').status_code, 200)
+            self.assertEqual(self.client.get('/nowplaying').json['now_playing'], '北京欢迎你')
+            self.assertTrue(worker.is_alive())
+            status_read.assert_called_once_with()
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertEqual(self.client.get('/nowplaying').json['seektrack_value'], 5)
 
     def test_controls_report_busy_without_treating_zero_as_failure(self):
         with patch.object(self.library, 'vol_set', return_value=0):

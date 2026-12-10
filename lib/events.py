@@ -2,6 +2,7 @@
 
 import json
 import logging
+import queue
 import threading
 import uuid
 
@@ -12,8 +13,9 @@ from flask import has_request_context, request
 ip2websock = {}
 ip2pane = {}  # Kept for compatibility with older callers; broadcasts do not use it.
 _client_ips = {}
-_send_locks = {}
+_client_outboxes = {}
 _clients_lock = threading.RLock()
+_OUTBOX_SIZE = 32
 
 
 def register_client(socket, client_ip):
@@ -21,7 +23,7 @@ def register_client(socket, client_ip):
     with _clients_lock:
         ip2websock[client_id] = socket
         _client_ips[client_id] = client_ip
-        _send_locks[client_id] = threading.RLock()
+        _client_outboxes[client_id] = queue.Queue(maxsize=_OUTBOX_SIZE)
     return client_id
 
 
@@ -29,19 +31,37 @@ def unregister_client(client_id):
     with _clients_lock:
         ip2websock.pop(client_id, None)
         _client_ips.pop(client_id, None)
-        _send_locks.pop(client_id, None)
+        _client_outboxes.pop(client_id, None)
 
 
 def send_client(client_id, message):
     with _clients_lock:
+        outbox = _client_outboxes.get(client_id)
+    if outbox is None:
+        return False
+    try:
+        outbox.put_nowait(json.dumps(message, ensure_ascii=False))
+        return True
+    except queue.Full:
+        logging.debug('Disconnecting browser with too many pending updates: %s', client_id)
+        unregister_client(client_id)
+        return False
+
+
+def flush_client(client_id):
+    """Send queued frames only from this client's WebSocket handler."""
+    with _clients_lock:
         socket = ip2websock.get(client_id)
-        send_lock = _send_locks.get(client_id)
+        outbox = _client_outboxes.get(client_id)
     if socket is None:
         return False
     try:
-        # Notifications and periodic updates can originate on different threads.
-        with send_lock:
-            socket.send(json.dumps(message, ensure_ascii=False))
+        for _ in range(_OUTBOX_SIZE):
+            try:
+                message = outbox.get_nowait()
+            except queue.Empty:
+                break
+            socket.send(message)
         return True
     except Exception:
         logging.debug("Removing disconnected browser %s", client_id, exc_info=True)

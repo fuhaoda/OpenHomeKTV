@@ -171,7 +171,8 @@ class VLCClient:
 			return file_path
 
 	def _process_running(self):
-		return self.process is not None and self.process.poll() is None
+		process = self.process
+		return process is not None and process.poll() is None
 
 	def _playback_token(self):
 		with self._status_lock:
@@ -749,7 +750,7 @@ class VLCClient:
 			self.is_transposing = False
 
 	def is_running(self):
-		return (self.process != None and self.process.poll() == None) or self.is_transposing
+		return self._process_running() or self.is_transposing
 
 	def is_playing(self):
 		if self.is_running():

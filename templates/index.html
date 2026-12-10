@@ -35,15 +35,15 @@ tr:nth-child(even) { background-color: rgb(50, 55, 55); }
 <body>
 	<nav class="navbar" role="navigation" aria-label="main navigation" style="position: fixed; top:0; width: 100%; overflow: hidden;">
 		<div class="navbar-brand" id="brand" style="padding-left: 10px">
-			<a id="home" class="navbar-item" onclick="switch_pane('/f_home')">
+			<a id="home" class="navbar-item" href="{{ url_for('home') }}">
 				<i class="icon icon-home-2" title="{{getString1(183)}}"></i>
 				<span>{{getString1(183)}}</span>
 			</a>
-			<a id="queue" class="navbar-item" onclick="switch_pane('/f_queue')">
+			<a id="queue" class="navbar-item" href="{{ url_for('queue') }}">
 				<i class="icon icon-list-numbered" title="{{getString1(112)}}"></i>
 				<span>{{getString1(112)}}</span>
 			</a>
-			<a id="browse" class="navbar-item" onclick="switch_pane('/f_browse')">
+			<a id="browse" class="navbar-item" href="{{ url_for('browse') }}">
 				<i class="icon icon-folder-open-empty" title="{{getString1(98)}}"></i>
 				<span>{{getString1(98)}}</span>
 			</a>
@@ -63,7 +63,7 @@ tr:nth-child(even) { background-color: rgb(50, 55, 55); }
 					<i class="icon icon-globe" title="{{getString1(184)}}"></i>
 					<span>{{getString1(1)}}</span>
 				</a>
-				<a id="info" class="navbar-item" onclick="switch_pane('/f_info')">
+				<a id="info" class="navbar-item" href="{{ url_for('info') }}">
 					<i class="icon icon-cog" title="{{getString1(193)}}"></i>
 					<span>{{getString1(135)}}</span>&nbsp;&nbsp;
 				</a>
@@ -76,41 +76,78 @@ tr:nth-child(even) { background-color: rgb(50, 55, 55); }
 			<div class="flash"></div>
 			<p id="notificationControls" style="float:right; cursor: pointer;">{{getString1(229)}}</p>
 		</div>
-		<div class="box" id="container" style="margin-top: 5px;"></div>
+		<div class="box" id="pane-request-status">
+			<p id="pane-request-message" role="status">{{getString1(242)}}</p>
+			<p id="pane-request-actions" class="hide">
+				<button id="pane-retry" type="button" class="button is-small">{{getString1(244)}}</button>
+				<a id="pane-direct" href="{{ url_for('home') }}">{{getString1(245)}}</a>
+			</p>
+		</div>
+		<div class="box hide" id="container" style="margin-top: 5px;"></div>
 	</div>
 <script>
-var timer = null, currentUser, ws = null, paneCleanup = null;
-var activePaneRequest = null, paneLoadSeq = 0;
+var currentUser, ws = null, paneCleanup = null;
+var activePaneRequest = null, paneRetryTimer = null, paneLoadSeq = 0;
 var last_pane = Cookies.get('last_pane') || '/f_home';
+var lastPaneUrl = last_pane;
 var reconnectTimer = null, reconnectDelay = 1000, closingPage = false;
 var notificationTimer = null;
 function closeNav() {
   $('.navbar-burger, .navbar-menu').removeClass('is-active');
 }
+function cancelPaneRequest() {
+  clearTimeout(paneRetryTimer);
+  paneRetryTimer = null;
+  if (activePaneRequest) activePaneRequest.abort();
+  activePaneRequest = null;
+}
 function switch_pane(name) {
-  var target = new URL(name, location.href);
+  var target;
+  try { target = new URL(name, location.href); }
+  catch (_) { target = new URL('/f_home', location.origin); }
   if (target.origin !== location.origin || !['/f_home', '/f_queue', '/f_browse', '/f_info'].includes(target.pathname)) {
     target = new URL('/f_home', location.origin);
   }
   var stem = target.pathname;
-  clearInterval(timer);
-  timer = null;
+  var requestSeq = ++paneLoadSeq;
+  cancelPaneRequest();
   if (typeof paneCleanup === 'function') paneCleanup();
   paneCleanup = null;
   $(document).off('scroll.ktvBrowse');
-  if (activePaneRequest && activePaneRequest.readyState !== 4) activePaneRequest.abort();
-  var requestSeq = ++paneLoadSeq;
   last_pane = stem;
+  lastPaneUrl = stem + target.search;
+  var requestUrl = lastPaneUrl;
   ['home', 'queue', 'browse', 'info'].forEach(function (pane) {
     $('#' + pane).toggleClass('is-active', stem === '/f_' + pane);
   });
-  activePaneRequest = $.get(target.pathname + target.search).done(function (data) {
-    if (requestSeq !== paneLoadSeq) return;
-    $('#container').html(data);
-    activePaneRequest = null;
-  }).fail(function (_xhr, status) {
-    if (requestSeq === paneLoadSeq && status !== 'abort') activePaneRequest = null;
-  });
+  $('#container').attr('inert', '');
+  $('#pane-request-message').text({{getString1(242)|tojson}});
+  $('#pane-request-actions').hide();
+  $('#pane-request-status').show();
+  function paneRequestFailed(retry) {
+    if (retry) {
+      paneRetryTimer = setTimeout(function () { paneRetryTimer = null; requestPane(false); }, 750);
+      return;
+    }
+    $('#pane-request-message').text({{getString1(243)|tojson}});
+    $('#pane-direct').attr('href', $('#' + stem.slice(3)).attr('href') + target.search);
+    $('#pane-request-actions').show();
+  }
+  function requestPane(retry) {
+    if (closingPage || requestSeq !== paneLoadSeq) return;
+    activePaneRequest = $.ajax({url: requestUrl, dataType: 'html', timeout: 12000}).done(function (data) {
+      if (closingPage || requestSeq !== paneLoadSeq) return;
+      activePaneRequest = null;
+      if (!data || !data.trim()) { paneRequestFailed(retry); return; }
+      $('#pane-request-status').hide();
+      $('#container').removeAttr('inert').show().html(data);
+    }).fail(function (xhr, status) {
+      if (closingPage || requestSeq !== paneLoadSeq || status === 'abort') return;
+      activePaneRequest = null;
+      paneRequestFailed(retry && (xhr.status === 0 || xhr.status >= 500));
+    });
+  }
+  requestPane(true);
   closeNav();
 }
 function get_refresh(url, pane) {
@@ -140,6 +177,12 @@ function setLanguage(lang, reload) {
 $('.navbar-burger').on('click', function () {
   $('.navbar-burger, .navbar-menu').toggleClass('is-active');
 });
+$('#home, #queue, #browse, #info').on('click', function (event) {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  switch_pane('/f_' + this.id);
+});
+$('#pane-retry').on('click', function () { switch_pane(lastPaneUrl); });
 function set_user(user) {
   return KTV.rememberUserName(user);
 }
@@ -188,34 +231,48 @@ function handleSocketMessage(raw) {
     }
   });
 }
+function scheduleSocketReconnect() {
+  if (closingPage || reconnectTimer !== null) return;
+  reconnectTimer = setTimeout(function () { reconnectTimer = null; open_wsock_if_nec(); }, reconnectDelay);
+  reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+}
 function open_wsock_if_nec() {
-  if (closingPage || (ws && ws.readyState < 2)) return ws;
-  var socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws_init');
+  if (closingPage || reconnectTimer !== null || (ws && ws.readyState < 2) || typeof WebSocket !== 'function') return;
+  var socket;
+  try {
+    socket = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws_init');
+  } catch (_) {
+    scheduleSocketReconnect();
+    return;
+  }
   ws = socket;
-  socket.addEventListener('open', function () { reconnectDelay = 1000; });
-  socket.addEventListener('message', function (event) { handleSocketMessage(event.data); });
-  socket.addEventListener('error', function () { socket.close(); });
+  socket.addEventListener('open', function () { if (ws === socket) reconnectDelay = 1000; });
+  socket.addEventListener('message', function (event) { if (ws === socket) handleSocketMessage(event.data); });
+  socket.addEventListener('error', function () { if (ws === socket) socket.close(); });
   socket.addEventListener('close', function () {
-    if (ws === socket) ws = null;
-    if (closingPage || reconnectTimer !== null) return;
-    reconnectTimer = setTimeout(function () { reconnectTimer = null; open_wsock_if_nec(); }, reconnectDelay);
-    reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+    if (ws !== socket) return;
+    ws = null;
+    scheduleSocketReconnect();
   });
-  return socket;
 }
 window.addEventListener('pagehide', function () {
   closingPage = true;
   clearTimeout(reconnectTimer);
-  if (ws) ws.close();
-  clearInterval(timer);
+  reconnectTimer = null;
+  var socket = ws;
+  ws = null;
+  if (socket) socket.close();
+  ++paneLoadSeq;
+  cancelPaneRequest();
   if (typeof paneCleanup === 'function') paneCleanup();
+  paneCleanup = null;
 });
 window.addEventListener('pageshow', function (event) {
-  if (event.persisted) { closingPage = false; reconnectTimer = null; open_wsock_if_nec(); switch_pane(last_pane); }
+  if (event.persisted) { closingPage = false; switch_pane(lastPaneUrl); open_wsock_if_nec(); }
 });
 document.addEventListener('visibilitychange', function () { if (!document.hidden) open_wsock_if_nec(); });
+switch_pane(lastPaneUrl);
 open_wsock_if_nec();
-switch_pane(last_pane);
 </script>
 </body>
 

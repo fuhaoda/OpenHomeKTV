@@ -115,6 +115,7 @@ class Karaoke:
 	default_logo_path = os.path.join(base_path, "logo.jpg")
 	logical_volume = None   # for normalized volume
 	status_dirty = True
+	_status_revision = 0
 	event_dirty = threading.Event()
 
 	def __init__(self, args):
@@ -351,8 +352,18 @@ class Karaoke:
 				path_text = self.render_font(sysfont_size, path, (255, 255, 0))
 				self.screen.blit(path_text[0], self.normalize((20, path_y)))
 				path_y += sysfont_size + 5
-			text2 = self.render_font(sysfont_size, getString(197) + ': %d'%len(self.available_songs), (255, 255, 0))
-			self.screen.blit(text2[0], self.normalize((20, path_y + 5)))
+			_, catalog = self.catalog_snapshot()
+			catalog_count = catalog['song_count']
+			if catalog['refreshing'] or (not catalog_count and not catalog['failed_roots'] and catalog['scanned_at'] is None):
+				messages = [getString(237 if catalog_count else 236), f"{getString(240)} {catalog['songs_found']:,}"]
+			else:
+				messages = [f"{getString(197)}: {catalog_count:,}"]
+				if catalog['failed_roots'] or not catalog_count:
+					messages.append(getString(238 if catalog['failed_roots'] else 241))
+			for message in messages:
+				text = self.render_font(sysfont_size, message, (255, 255, 0))
+				self.screen.blit(text[0], self.normalize((20, path_y + 5)))
+				path_y += sysfont_size + 5
 
 	def render_font(self, sizes, text, *kargs):
 		if type(sizes) != list:
@@ -542,6 +553,7 @@ class Karaoke:
 	def play_file(self, file_path, extra_params=None):
 		with self.state_lock:
 			self.switchingSong = True
+			self._status_revision += 1
 			self._audio_resume_fallback = None
 			is_new_media = file_path != self.now_playing_filename
 		try:
@@ -556,6 +568,8 @@ class Karaoke:
 					self.show_subtitle = saved.get('show_subtitle', True)
 			with self.state_lock:
 				params = self._playback_parameters(extra_params, self.pending_audio_track_cli_index)
+				if is_new_media:
+					self.player_state = {}
 				self.now_playing = self.filename_from_path(file_path)
 				self.now_playing_filename = file_path
 				self.is_paused = '--start-paused' in params
@@ -608,6 +622,7 @@ class Karaoke:
 					self.volume = round(float(actual_volume))
 				except (ValueError, TypeError):
 					self.volume = volume
+				self.player_state = {}
 				self.media_vol = media_vol
 				if self.normalize_vol:
 					self.logical_volume = self.volume * media_vol
@@ -831,6 +846,8 @@ class Karaoke:
 			generation = self.vlcclient.playback_generation
 			if fallback_track is not None:
 				self.switchingSong = True
+				self._status_revision += 1
+				self.event_dirty.set()
 		try:
 			original = None
 			if fallback_track is not None:
@@ -841,7 +858,10 @@ class Karaoke:
 				return False
 			with self.state_lock:
 				self.is_paused = not was_paused
+				self._status_revision += 1
+				self.player_state['state'] = 'paused' if self.is_paused else 'playing'
 				self.status_dirty = True
+				self.event_dirty.set()
 			if fallback_track is None:
 				return True
 			if original is None:
@@ -960,10 +980,10 @@ class Karaoke:
 				return
 			file_path = self.now_playing_filename
 			prev_index = self.audio_track_index
-			generation = getattr(self.vlcclient, 'playback_generation', None)
+			identity = self._playback_status_identity()
 		current_id, track_ids, source = self.vlcclient.get_audio_track_info(xml, file_path)
 		with self.state_lock:
-			if source == 'stale' or self.switchingSong or self.now_playing_filename != file_path or generation != getattr(self.vlcclient, 'playback_generation', None):
+			if source == 'stale' or self.switchingSong or identity != self._playback_status_identity():
 				return
 			new_total = len(track_ids) or 1
 			try:
@@ -1116,6 +1136,7 @@ class Karaoke:
 			self.audio_track_total = len(status.track_ids)
 			self.audio_track_source = 'native'
 			self.is_paused = status.state == 'paused'
+			self.player_state.update(state=status.state, time=status.position, length=status.length, rate=status.rate)
 			if self.is_paused and self._audio_resume_fallback is None:
 				self._audio_resume_fallback = previous_track
 
@@ -1161,6 +1182,8 @@ class Karaoke:
 			file_path = self.now_playing_filename
 			generation = self.vlcclient.playback_generation
 			self.switchingSong = True
+			self._status_revision += 1
+			self.event_dirty.set()
 		try:
 			read_deadline = time.monotonic() + 1
 			while True:
@@ -1223,29 +1246,36 @@ class Karaoke:
 			params.append('--start-paused')
 		return self.play_file(file_path, params)
 
-	def get_state(self):
-		def snapshot(include_cached=True):
-			defaults = {'volume': self.volume, 'time': 0, 'length': 0, 'audiodelay': self.audio_delay,
-				'subtitledelay': self.subtitle_delay, 'rate': self.play_speed, 'state': 'paused'}
-			if include_cached:
-				defaults.update(self.player_state)
-			return defaultdict(lambda: None, defaults)
+	def _playback_status_identity(self):
+		return (self.now_playing_filename, getattr(self.vlcclient, 'playback_generation', None), self._status_revision)
+
+	def get_cached_state(self):
+		"""Return player state without contacting VLC or probing the media file."""
 		with self.state_lock:
-			if self.switchingSong or self.vlcclient is None or self.vlcclient.is_transposing:
-				return snapshot()
-			if not self.is_file_playing():
-				return snapshot(include_cached=False)
-			file_path = self.now_playing_filename
-			generation = getattr(self.vlcclient, 'playback_generation', None)
+			state = {'volume': self.volume, 'time': 0, 'length': 0, 'audiodelay': self.audio_delay,
+			         'subtitledelay': self.subtitle_delay, 'rate': self.play_speed,
+			         'state': 'paused' if self.is_paused else 'playing'}
+			if self.switchingSong or self.is_file_playing():
+				state.update(self.player_state)
+			else:
+				state['state'] = 'paused'
+			return state
+
+	def get_state(self):
+		with self.state_lock:
+			if self.switchingSong or not self.is_file_playing() or self.vlcclient.is_transposing:
+				return self.get_cached_state()
+			identity = self._playback_status_identity()
 		new_state = self.vlcclient.get_info_xml()
 		with self.state_lock:
-			if self.switchingSong or self.now_playing_filename != file_path or generation != getattr(self.vlcclient, 'playback_generation', None):
-				return snapshot()
+			if self.switchingSong or identity != self._playback_status_identity():
+				return self.get_cached_state()
 		self.update_audio_track_status()
 		with self.state_lock:
-			if not self.switchingSong and self.now_playing_filename == file_path and generation == getattr(self.vlcclient, 'playback_generation', None):
-				self.player_state.update({key: value for key, value in new_state.items() if value is not None})
-			return snapshot()
+			if not self.switchingSong and identity == self._playback_status_identity():
+				self.player_state.update({key: value for key, value in new_state.items()
+				                          if value is not None and (not isinstance(value, float) or math.isfinite(value))})
+			return self.get_cached_state()
 
 
 	@serialized_playback

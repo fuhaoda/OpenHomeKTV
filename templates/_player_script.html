@@ -5,10 +5,14 @@ var audiodelay_typing = false, playspeed_typing = false, subdelay_typing = false
   function initializePlayer() {
     var spa = typeof switch_pane === 'function';
     var loadSequence = spa ? paneLoadSeq : null;
-    var stopped = false, pending = null, obj = {};
+    var stopped = false, pending = null, obj = {}, trackSwitchPending = false;
     function active() { return !stopped && (!spa || (last_pane === '/f_home' && paneLoadSeq === loadSequence)); }
     function finite(value, fallback) { return value !== null && Number.isFinite(Number(value)) ? Number(value) : fallback; }
     function semitones(value) { return (Number(value) > 0 ? '+' : '') + finite(value, 0) + {{getString1(91)|tojson}}; }
+    function updateTrackButton() {
+      $('#next-audio-track').prop('disabled', trackSwitchPending || !!obj.switching_song ||
+        finite(obj.audio_track_total, 1) <= 1);
+    }
     function update(data) {
       if (!active()) return;
       var parsed = KTV.parseData(data);
@@ -38,7 +42,7 @@ var audiodelay_typing = false, playspeed_typing = false, subdelay_typing = false
       $('#subtitle-sel').css('text-decoration', obj.show_subtitle === false ? 'line-through' : '');
       var total = finite(obj.audio_track_total, 1), index = finite(obj.audio_track_index, 1);
       $('#audio-track-status').text(index + '/' + total);
-      $('#next-audio-track').prop('disabled', total <= 1);
+      updateTrackButton();
       $('#pause-resume').toggleClass('icon-pause', !obj.is_paused).toggleClass('icon-play', !!obj.is_paused);
       $('#playing_gif').toggle(!obj.is_paused && !!obj.now_playing);
       $('#playing_png').toggle(!!obj.is_paused && !!obj.now_playing);
@@ -48,20 +52,30 @@ var audiodelay_typing = false, playspeed_typing = false, subdelay_typing = false
     }
     function refresh() {
       if (!active() || pending) return;
-      pending = $.get('/nowplaying').done(function (data) { if (active()) update(data); })
+      pending = $.ajax({url: '/nowplaying', cache: false, timeout: 5000})
+        .done(function (data) { if (active()) update(data); })
         .always(function () { pending = null; });
     }
     function command(url, data) {
-      return $.get(url, data).fail(KTV.showRequestError).always(function () { if (active()) refresh(); });
+      return $.ajax({url: url, data: data, cache: false, timeout: 25000}).fail(function (xhr, status) {
+        if (!active() || status === 'abort') return;
+        if (xhr.responseJSON && typeof xhr.responseJSON.error === 'string') KTV.showRequestError(xhr);
+        else showNotification({{getString1(246)|tojson}}, 'is-danger', 6000);
+      }).always(function () { if (active()) refresh(); });
     }
     function owner() {
       return obj.now_playing_user === 'Random' || Cookies.get('user') === obj.now_playing_user;
     }
     $('.control-box').hide();
+    updateTrackButton();
     $('#next-audio-track').on('click', function () {
-      var button = this;
-      button.disabled = true;
-      command('/next_audio_track').always(function () { if (active()) button.disabled = finite(obj.audio_track_total, 1) <= 1; });
+      if (!active() || this.disabled) return;
+      trackSwitchPending = true;
+      updateTrackButton();
+      command('/next_audio_track').always(function () {
+        trackSwitchPending = false;
+        if (active()) updateTrackButton();
+      });
     });
     $('#pause-resume').on('click', function () { command('/pause'); });
     $('#restart').on('click', function () { if (owner() || confirm({{getString1(71)|tojson}})) command('/restart'); });
@@ -110,7 +124,15 @@ var audiodelay_typing = false, playspeed_typing = false, subdelay_typing = false
     var poll = setInterval(refresh, 1500);
     function stop() { stopped = true; clearInterval(poll); if (pending) pending.abort(); }
     if (spa) { window.updateNowPlaying = update; window.paneCleanup = stop; }
-    else window.addEventListener('pagehide', stop, {once: true});
+    else {
+      window.addEventListener('pagehide', stop);
+      window.addEventListener('pageshow', function (event) {
+        if (!event.persisted) return;
+        stopped = false;
+        poll = setInterval(refresh, 1500);
+        refresh();
+      });
+    }
     refresh();
   }
   if (document.readyState === 'loading') $(initializePlayer);

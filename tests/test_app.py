@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -39,6 +40,7 @@ def make_library(root):
     library.platform = 'osx'
     library.url = 'http://127.0.0.1:5232/'
     library.logo_path = library.default_logo_path
+    library.initialize_catalog(cache_dir=Path(root) / '.catalog-cache')
     library.get_available_songs()
     return library
 
@@ -178,9 +180,66 @@ class ApplicationTests(unittest.TestCase):
     def test_refresh_publishes_new_catalog_without_reusing_old_date_cache(self):
         old = self.library.song_catalog
         (self.root / 'new.mpg').touch()
-        self.assertEqual(self.client.get('/refresh').status_code, 302)
+        started = threading.Event()
+        proceed = threading.Event()
+        scan = self.library.catalog_cache.refresh
+
+        def slow_scan(previous):
+            started.set()
+            if not proceed.wait(2):
+                raise TimeoutError('test did not release the scan')
+            return scan(previous)
+
+        with patch.object(self.library.catalog_cache, 'refresh', side_effect=slow_scan) as refresh:
+            try:
+                response = self.client.get('/refresh', headers={'X-Requested-With': 'XMLHttpRequest'})
+                self.assertEqual(response.status_code, 202)
+                self.assertTrue(started.wait(1))
+                self.assertEqual(self.client.get('/refresh').status_code, 302)
+                status = self.client.get('/catalog_status').json
+                self.assertTrue(status['refreshing'])
+                self.assertEqual(status['song_count'], 5)
+                browse = self.client.get('/f_browse')
+                self.assertIn(b'Showing available songs', browse.data)
+                self.assertNotIn(b'new.mpg', browse.data)
+                refresh.assert_called_once_with(old)
+            finally:
+                proceed.set()
+
+            deadline = time.monotonic() + 2
+            while self.client.get('/catalog_status').json['refreshing'] and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertFalse(self.client.get('/catalog_status').json['refreshing'])
         self.assertIsNot(self.library.song_catalog, old)
         self.assertEqual(len(self.library.available_songs), 6)
+        self.assertIn(b'new.mpg', self.client.get('/browse').data)
+
+    def test_slow_initial_delay_read_does_not_block_browse_or_override_user_choice(self):
+        self.library._initial_delays_ready = threading.Event()
+        self.library._initial_delay_settings = (str(self.root / '.delays'), True)
+        started = threading.Event()
+        proceed = threading.Event()
+
+        def slow_read(_filename):
+            started.set()
+            if not proceed.wait(2):
+                raise TimeoutError('test did not release the settings read')
+            return {'song.mp4': {'audio_delay': 0.5}}
+
+        with patch.object(self.library, 'read_delay_settings', side_effect=slow_read):
+            worker = threading.Thread(target=self.library.load_initial_delays, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(started.wait(1))
+                self.assertEqual(self.client.get('/f_browse').status_code, 200)
+                self.assertEqual(self.client.get('/save_delays/false').status_code, 200)
+            finally:
+                proceed.set()
+                worker.join(2)
+
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(self.library.save_delays)
+        self.assertEqual(self.library.delays, {})
 
     def test_queue_updates_publish_even_during_song_switch(self):
         class StopLoop(BaseException):

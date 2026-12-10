@@ -1,0 +1,60 @@
+{% if catalog_status.refreshing %}
+<p id="catalog-status" class="has-text-grey" role="status">
+  {{ getString1(237 if catalog_status.song_count else 236) }}
+</p>
+<script>
+(function () {
+  const status = document.getElementById('catalog-status');
+  const browseUrl = {{ request.full_path|tojson }};
+  const inPane = typeof switch_pane === 'function';
+  const hadSongs = {{ (catalog_status.song_count > 0)|tojson }};
+  let stopped = false;
+  let timer;
+  function schedule() {
+    if (!stopped && status.isConnected) timer = setTimeout(checkStatus, 2500);
+  }
+  function checkStatus() {
+    if (stopped || !status.isConnected) return;
+    fetch({{ url_for('catalog_status')|tojson }})
+      .then(function (response) { return response.json(); })
+      .then(function (result) {
+        if (stopped || !status.isConnected) return;
+        if (result.refreshing) {
+          schedule();
+          return;
+        }
+        if (result.failed_roots && hadSongs) {
+          status.classList.replace('has-text-grey', 'has-text-warning');
+          status.textContent = {{ getString1(238)|tojson }};
+          return;
+        }
+        const link = document.createElement('a');
+        link.href = browseUrl;
+        link.textContent = {{ getString1(239)|tojson }};
+        if (inPane) {
+          link.addEventListener('click', function (event) {
+            event.preventDefault();
+            switch_pane(browseUrl);
+          });
+        }
+        const search = document.getElementById('browse-search-input');
+        if (hadSongs || (search && (document.activeElement === search || search.value !== search.defaultValue))) {
+          status.replaceChildren(link);
+        } else if (inPane) {
+          switch_pane(browseUrl);
+        } else {
+          location.reload();
+        }
+      })
+      .catch(schedule);
+  }
+  schedule();
+  if (inPane) paneCleanup = function () {
+    stopped = true;
+    clearTimeout(timer);
+  };
+})();
+</script>
+{% elif catalog_status.failed_roots %}
+<p class="has-text-warning" role="status">{{ getString1(238) }}</p>
+{% endif %}

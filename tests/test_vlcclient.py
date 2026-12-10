@@ -1,7 +1,9 @@
 import io
 import os
 import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -147,6 +149,47 @@ class VLCClientTests(unittest.TestCase):
         self.assertFalse(self.client.is_transposing)
         self.assertIsNone(self.client.process)
 
+    def test_http_source_extends_installed_status_and_is_removed_on_stop(self):
+        installed = '<root><?vlc httprequests.processcommands() ?></root>\n'
+        with tempfile.TemporaryDirectory() as install:
+            self.client.path = str(Path(install) / 'vlc')
+            Path(self.client.path).touch()
+            status_path = Path(install) / 'share/lua/http/requests/status.xml'
+            status_path.parent.mkdir(parents=True)
+            status_path.write_text(installed, encoding='utf-8')
+            _, _, _, popen = self.launch(replies=[response(status()), response(status())])
+            args = popen.call_args.args[0]
+            private_source = Path(args[args.index('--http-src') + 1])
+            staged = (private_source / 'requests/status.xml').read_text(encoding='utf-8')
+            self.addCleanup(self.client.kill)
+            self.assertIn('httprequests.processcommands()', staged)
+            self.assertIn('vlc.var.get_list(input, "audio-es")', staged)
+            self.assertEqual(status_path.read_text(encoding='utf-8'), installed)
+            self.client.kill()
+            self.assertFalse(private_source.exists())
+
+    def test_short_startup_deadline_bounds_previous_process_stop_and_new_readiness(self):
+        previous, replacement = Process(), Process()
+        self.client.process = previous
+        self.client.startup_timeout = 10
+        deadline = self.clock.now + 0.45
+        opening = response('<root><state>opening</state></root>')
+        with patch('lib.vlcclient.subprocess.Popen', return_value=replacement), patch('lib.vlcclient.requests.get', return_value=opening):
+            with self.assertRaisesRegex(PlaybackError, 'timed out'):
+                self.client.play_file('/media/song.mp4', 50, deadline=deadline)
+        self.assertLessEqual(self.clock.now, deadline)
+        self.assertLessEqual(previous.wait_calls[0], 0.25)
+        self.assertTrue(previous.killed)
+        self.assertTrue(replacement.killed)
+
+    def test_expired_startup_deadline_leaves_existing_playback_alone(self):
+        previous = Process()
+        self.client.process = previous
+        with self.assertRaisesRegex(PlaybackError, 'timed out'):
+            self.client.play_file('/media/song.mp4', 50, deadline=self.clock.now)
+        self.assertIs(self.client.process, previous)
+        self.assertFalse(previous.killed)
+
     def test_previous_process_is_reaped_before_new_launch(self):
         previous = Process()
         self.client.process = previous
@@ -201,6 +244,27 @@ class VLCClientTests(unittest.TestCase):
         with patch('lib.vlcclient.requests.get', return_value=response(status())) as get:
             self.client.command(deadline=self.clock.now + 0.05)
         self.assertLessEqual(get.call_args.kwargs['timeout'], 0.051)
+
+    def test_native_audio_tracks_come_from_one_fresh_status(self):
+        self.client.process = Process()
+        self.client.last_status_text = status(current=2)
+        live = status(tracks=(257, 258, -1, 258), current=258)
+        deadline = self.clock.now + 0.06
+        with patch('lib.vlcclient.requests.get', return_value=response(live)) as get:
+            self.assertEqual(self.client.get_native_audio_tracks(deadline=deadline), (258, [257, 258]))
+            self.assertLessEqual(get.call_args.kwargs['timeout'], 0.061)
+            self.assertEqual(get.call_count, 1)
+        self.assertEqual(self.client.last_status_text, status(current=2))
+
+    def test_native_tracks_reject_cached_failures_and_unknown_ids(self):
+        self.client.process = Process()
+        self.client.last_status_text = status(current=2)
+        with patch('lib.vlcclient.requests.get', side_effect=requests.Timeout) as get:
+            self.assertIsNone(self.client.get_native_audio_tracks())
+            self.assertEqual(get.call_count, 1)
+        self.assertIsNone(self.client.get_native_audio_tracks(status(current=99)))
+        self.assertIsNone(self.client.get_native_audio_tracks('<root><state>playing</state></root>'))
+        self.assertEqual(self.client.get_native_audio_tracks(status(current=-1)), (-1, [1, 2]))
 
     def test_skip_can_stop_a_live_process_when_its_http_interface_is_unresponsive(self):
         process = Process()
@@ -328,6 +392,18 @@ class VLCClientTests(unittest.TestCase):
             result = self.client.command()
         self.assertEqual(result.status_code, 409)
         self.assertEqual(self.client.get_val_xml(self.client.last_status_text, 'volume'), '90')
+
+    def test_late_status_cannot_overwrite_a_newer_track_in_the_same_player(self):
+        self.client.process = Process()
+
+        def delayed_reply(*args, **kwargs):
+            with patch('lib.vlcclient.requests.get', return_value=response(status(current=2))):
+                self.client.set_audio_track(2)
+            return response(status(current=1))
+
+        with patch('lib.vlcclient.requests.get', side_effect=delayed_reply):
+            self.assertEqual(self.client.get_status(), status(current=2))
+        self.assertEqual(self.client.last_status_text, status(current=2))
 
     def test_stale_control_retry_never_targets_the_next_player(self):
         self.client.process = Process()

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import os, sys, random, time, json
 import logging, socket, subprocess, threading
 import shutil
@@ -9,10 +11,12 @@ import re
 import tempfile
 from subprocess import check_output
 from collections import *
+from dataclasses import dataclass
 from functools import wraps
 
 from lib.media import media_title
 from lib.catalog import MediaCatalog
+from lib.catalog_cache import CatalogCache
 from lib.names import normalize_user_name, UserNameError
 
 # pygame 2.5.x imports pkg_resources during startup, which emits a deprecation
@@ -36,6 +40,17 @@ if get_platform() != "windows":
 	from signal import SIGALRM, alarm, signal
 
 from lib.events import ip2websock, ip2pane, ws_send, flash
+
+
+@dataclass(frozen=True)
+class _AudioPlayback:
+	current_track: int
+	track_ids: tuple[int, ...]
+	position: float
+	length: float
+	state: str
+	rate: float
+	volume: float | None
 
 
 def synchronized_state(method):
@@ -136,8 +151,15 @@ class Karaoke:
 
 		logging.debug(vars(args))
 
-		if self.save_delays:
-			self.init_save_delays()
+		self.delays = {}
+		self.delays_dirty = False
+		self._initial_delays_ready = threading.Event()
+		self._initial_delay_settings = None
+		if self.save_delays == 'auto':
+			self._initial_delay_settings = (self.dft_delays_file, True)
+			self.save_delays = None
+		elif self.save_delays:
+			self._initial_delay_settings = (self.save_delays, False)
 
 		# Generate connection URL and QR code, retry in case pi is still starting up
 		# and doesn't have an IP yet (occurs when launched from /etc/rc.local)
@@ -159,9 +181,8 @@ class Karaoke:
 
 		self.url = "%s://%s:%s" % (('https' if self.ssl else 'http'), self.ip, self.port)
 
-		# get songs from configured media paths
-		self.get_available_songs()
-		self.song2vol = self.load_volume_cache()
+		self.initialize_catalog()
+		self.song2vol = None
 
 		# clean up old sessions
 		self.kill_player()
@@ -375,11 +396,59 @@ class Karaoke:
 	def get_available_songs(self):
 		logging.info("Fetching available songs in: " + ", ".join(self.media_paths))
 		catalog = MediaCatalog(self.media_paths)
-		with getattr(self, 'state_lock', threading.RLock()):
-			self.song_catalog = catalog
-			self.songname_trans = catalog.sort_names
-			self.available_songs = list(catalog.songs)
-			self.available_song_set = catalog.song_set
+		with self.state_lock:
+			self._publish_catalog(catalog)
+
+	def initialize_catalog(self, cache_dir=None):
+		self.catalog_cache = CatalogCache(self.media_paths, cache_dir=cache_dir)
+		self.catalog_refreshing = False
+		self.catalog_failures = ()
+		self._publish_catalog(self.catalog_cache.load() or MediaCatalog([]))
+
+	def _publish_catalog(self, catalog):
+		self.song_catalog = catalog
+		self.songname_trans = catalog.sort_names
+		self.available_songs = list(catalog.songs)
+		self.available_song_set = catalog.song_set
+
+	def catalog_snapshot(self):
+		with self.state_lock:
+			catalog = self.song_catalog
+			return catalog, {
+				'refreshing': self.catalog_refreshing,
+				'scanned_at': catalog.scanned_at,
+				'failed_roots': len(self.catalog_failures),
+				'song_count': len(catalog.songs),
+			}
+
+	def request_catalog_refresh(self):
+		with self.state_lock:
+			if self.catalog_refreshing:
+				return
+			self.catalog_refreshing = True
+			try:
+				threading.Thread(target=self._refresh_catalog, args=(self.song_catalog,),
+				                 daemon=True, name='catalog-refresh').start()
+			except Exception:
+				self.catalog_refreshing = False
+				raise
+
+	def _refresh_catalog(self, previous):
+		try:
+			result = self.catalog_cache.refresh(previous)
+		except Exception:
+			logging.exception('Unable to refresh the song library')
+			with self.state_lock:
+				self.catalog_failures = self.catalog_cache.media_paths
+				self.catalog_refreshing = False
+			return
+		with self.state_lock:
+			if result.catalog is not previous:
+				self._publish_catalog(result.catalog)
+			self.catalog_failures = result.failures
+			self.catalog_refreshing = False
+		logging.info('Song library ready with %d videos (%d media folders could not be scanned)',
+		             len(result.catalog.songs), len(result.failures))
 
 	def get_all_assoc_files(self, song_path):
 		song_dir = os.path.dirname(song_path)
@@ -443,36 +512,40 @@ class Karaoke:
 		if self.vlcclient is not None:
 			self.vlcclient.kill()
 
+	def _playback_parameters(self, params, track_id):
+		params = list(params or [])
+		if self.platform != 'osx' and not self.hide_splash_screen:
+			window = pygame.display.get_wm_info().get('window')
+			if window:
+				params += ['--drawable-hwnd' if self.platform == 'windows' else '--drawable-xid', hex(window)]
+		if self.audio_delay:
+			params.append(f'--audio-desync={self.audio_delay * 1000}')
+		if self.subtitle_delay:
+			params.append(f'--sub-delay={self.subtitle_delay * 10}')
+		params.append('--sub-track=0' if self.show_subtitle else '--sub-track=-1')
+		if track_id is not None:
+			params.append(f'--audio-track-id={track_id}')
+		if self.play_speed != 1:
+			params.append(f'--rate={self.play_speed}')
+		return params
+
 	@serialized_playback
 	def play_file(self, file_path, extra_params=None):
-		params = list(extra_params or [])
 		with self.state_lock:
 			self.switchingSong = True
 			is_new_media = file_path != self.now_playing_filename
 		try:
 			if is_new_media:
+				if getattr(self, '_initial_delay_settings', None):
+					self._initial_delays_ready.wait(0.25)
 				with self.state_lock:
 					self.auto_save_delays()
 					saved = self.get_saved_delays(file_path) if self.save_delays else {}
 					self.audio_delay = saved.get('audio_delay', 0)
 					self.subtitle_delay = saved.get('subtitle_delay', 0)
 					self.show_subtitle = saved.get('show_subtitle', True)
-				if self.pending_audio_track_index is None and self.pending_audio_track_cli_index is None:
-					self.prepare_default_audio_track(file_path)
 			with self.state_lock:
-				if self.platform != 'osx' and not self.hide_splash_screen:
-					window = pygame.display.get_wm_info().get('window')
-					if window:
-						params += ['--drawable-hwnd' if self.platform == 'windows' else '--drawable-xid', hex(window)]
-				if self.audio_delay:
-					params.append(f'--audio-desync={self.audio_delay * 1000}')
-				if self.subtitle_delay:
-					params.append(f'--sub-delay={self.subtitle_delay * 10}')
-				params.append('--sub-track=0' if self.show_subtitle else '--sub-track=-1')
-				if self.pending_audio_track_cli_index is not None:
-					params.append(f'--audio-track-id={self.pending_audio_track_cli_index}')
-				if self.play_speed != 1:
-					params.append(f'--rate={self.play_speed}')
+				params = self._playback_parameters(extra_params, self.pending_audio_track_cli_index)
 				self.now_playing = self.filename_from_path(file_path)
 				self.now_playing_filename = file_path
 				self.is_paused = '--start-paused' in params
@@ -492,21 +565,31 @@ class Karaoke:
 				xml = self.vlcclient.play_file_transpose(file_path, transpose, volume, params)
 			if not isinstance(xml, str) or not xml:
 				raise vlcclient.PlaybackError("VLC did not return playback status")
+			xml = self._ready_startup_audio_status(xml)
 			current_track, desired_track = self.set_default_audio_track(xml)
 			submitted_track = next((parameter.split('=', 1)[1] for parameter in params if parameter.startswith('--audio-track-id=')), None)
-			if desired_track is not None and str(submitted_track) != str(desired_track) and current_track != desired_track:
-				# When no prelaunch metadata was available, the first valid status may
-				# reveal the accompaniment track. Apply it once, rather than only
-				# updating the UI label while the original audio keeps playing.
-				params = [parameter for parameter in params if not parameter.startswith('--audio-track-id=')]
-				params.append(f'--audio-track-id={desired_track}')
-				if transpose == 0:
-					xml = self.vlcclient.play_file(file_path, volume, params)
-				else:
-					xml = self.vlcclient.play_file_transpose(file_path, transpose, volume, params)
-				if not isinstance(xml, str) or not xml:
-					raise vlcclient.PlaybackError("VLC did not return playback status")
-				self.set_default_audio_track(xml)
+			if desired_track is not None and current_track != desired_track:
+				native_tracks = self.vlcclient.get_native_audio_tracks(xml)
+				if native_tracks is not None and desired_track in native_tracks[1]:
+					# On VLC versions with live track information, choose the
+					# accompaniment using the actual IDs from the loaded media.
+					deadline = time.monotonic() + 1
+					self.vlcclient.set_audio_track(desired_track, deadline=deadline)
+					response = self.vlcclient.command(deadline=deadline, max_attempts=1)
+					if response.status_code == 200 and self.vlcclient.get_native_audio_tracks(response.text) is not None:
+						xml = response.text
+						self.set_default_audio_track(xml)
+				elif native_tracks is None and str(submitted_track) != str(desired_track):
+					# Retain the best available default on older VLC interfaces.
+					params = [parameter for parameter in params if not parameter.startswith('--audio-track-id=')]
+					params.append(f'--audio-track-id={desired_track}')
+					if transpose == 0:
+						xml = self.vlcclient.play_file(file_path, volume, params)
+					else:
+						xml = self.vlcclient.play_file_transpose(file_path, transpose, volume, params)
+					if not isinstance(xml, str) or not xml:
+						raise vlcclient.PlaybackError("VLC did not return playback status")
+					self.set_default_audio_track(xml)
 			with self.state_lock:
 				self.has_subtitle = "<info name='Type'>Subtitle</info>" in xml
 				self.has_video = "<info name='Type'>Video</info>" in xml
@@ -829,18 +912,6 @@ class Karaoke:
 			return 2
 		return 1
 
-	def prepare_default_audio_track(self, file_path):
-		_, track_ids, _ = self.vlcclient.get_audio_track_info(file_path=file_path)
-		if not track_ids:
-			return
-		desired_index = self._get_default_audio_track_index(track_ids)
-		with self.state_lock:
-			self.audio_track_total = len(track_ids)
-			self.audio_track_index = desired_index
-			if desired_index > 1:
-				self.pending_audio_track_index = desired_index
-				self.pending_audio_track_cli_index = self._get_audio_track_id(track_ids, desired_index)
-
 	def update_audio_track_status(self, xml=None):
 		with self.state_lock:
 			if self.switchingSong:
@@ -865,6 +936,22 @@ class Karaoke:
 			self.audio_track_total = new_total
 			self.audio_track_source = source or 'unknown'
 
+	def _ready_startup_audio_status(self, xml):
+		deadline = time.monotonic() + 1
+		tracks = self.vlcclient.get_native_audio_tracks(xml)
+		while tracks is not None and len(tracks[1]) < 2 and time.monotonic() < deadline:
+			# The first status can list video before all audio tracks are available.
+			if tracks[0] in tracks[1] and (self.vlcclient.get_val_xml(xml, 'state') == 'paused'
+					or (self.read_player_number(xml, 'position') or 0) > 0):
+				break
+			time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+			response = self.vlcclient.command(deadline=deadline, max_attempts=1)
+			if response.status_code == 200:
+				available = self.vlcclient.get_native_audio_tracks(response.text)
+				if available is not None:
+					tracks, xml = available, response.text
+		return xml
+
 	def set_default_audio_track(self, xml=None):
 		current_id, track_ids, source = self.vlcclient.get_audio_track_info(xml, self.now_playing_filename)
 		with self.state_lock:
@@ -873,9 +960,89 @@ class Karaoke:
 			if desired_index is None:
 				desired_index = self._get_default_audio_track_index(track_ids)
 			self.audio_track_total = len(track_ids) or 1
-			self.audio_track_index = min(max(desired_index, 1), self.audio_track_total)
+			desired_index = min(max(desired_index, 1), self.audio_track_total)
+			self.audio_track_index = track_ids.index(current_id) + 1 if current_id in track_ids else desired_index
 			self.status_dirty = True
-			return current_id, self._get_audio_track_id(track_ids, self.audio_track_index) if track_ids else None
+			return current_id, self._get_audio_track_id(track_ids, desired_index) if track_ids else None
+
+	def _read_audio_playback(self, generation, deadline):
+		response = self.vlcclient.command(deadline=deadline, max_attempts=1)
+		if response.status_code != 200 or generation != self.vlcclient.playback_generation:
+			return None
+		xml = response.text
+		tracks = self.vlcclient.get_native_audio_tracks(xml)
+		state = self.vlcclient.get_val_xml(xml, 'state')
+		if tracks is None or state not in ('paused', 'playing'):
+			return None
+		length = self.read_player_number(xml, 'length') or 0
+		fraction = self.read_player_number(xml, 'position')
+		position = self.read_player_number(xml, 'time')
+		if length > 0 and fraction is not None and 0 <= fraction <= 1:
+			position = length * fraction
+		if position is None or position < 0:
+			return None
+		current_track, track_ids = tracks
+		rate = self.read_player_number(xml, 'rate') or self.play_speed
+		volume = self.read_player_number(xml, 'volume')
+		return _AudioPlayback(current_track, tuple(track_ids), position, length, state, rate, volume)
+
+	def _wait_for_audio_track(self, generation, original, track_id, started_at, deadline):
+		first_position = None
+		while time.monotonic() < deadline and generation == self.vlcclient.playback_generation and self.is_file_playing():
+			status = self._read_audio_playback(generation, deadline)
+			now = time.monotonic()
+			elapsed = now - started_at
+			if status is not None and status.current_track == track_id and track_id in status.track_ids and status.state == original.state:
+				if original.state == 'paused':
+					if abs(status.position - original.position) <= 1:
+						return status
+				elif original.position - 1 <= status.position <= original.position + 1 + elapsed * original.rate:
+					if first_position is None or status.position < first_position:
+						first_position, first_time = status.position, now
+					elif now - first_time >= 0.25 and status.position - first_position >= 0.08:
+						return status
+				else:
+					first_position = None
+			else:
+				first_position = None
+			time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+		return None
+
+	def _reopen_with_audio_track(self, file_path, original, track_id):
+		started_at = time.monotonic()
+		deadline = started_at + self.audio_track_reopen_timeout
+		params = [f'--start-time={original.position}']
+		if original.state == 'paused':
+			params.append('--start-paused')
+		with self.state_lock:
+			params = self._playback_parameters(params, track_id)
+			volume = self.volume if original.volume is None else original.volume
+			transpose = self.now_playing_transpose
+		try:
+			if transpose:
+				xml = self.vlcclient.play_file_transpose(file_path, transpose, volume, params, deadline=deadline)
+			else:
+				xml = self.vlcclient.play_file(file_path, volume, params, deadline=deadline)
+		except vlcclient.PlaybackError as error:
+			logging.warning("VLC could not reopen the song on audio track %s: %s", track_id, error)
+			return None
+		native_tracks = self.vlcclient.get_native_audio_tracks(xml)
+		if native_tracks is not None and native_tracks[0] != track_id and track_id in native_tracks[1]:
+			self.vlcclient.set_audio_track(track_id, deadline=min(deadline, time.monotonic() + 1))
+		if original.state == 'paused' and round(original.position) > 0:
+			# Some VLC demuxers defer --start-time indefinitely with --start-paused.
+			self.vlcclient.command(f'seek&val={round(original.position)}', deadline=deadline, max_attempts=1)
+		return self._wait_for_audio_track(self.vlcclient.playback_generation, original, track_id, started_at, deadline)
+
+	def _record_audio_playback(self, status):
+		with self.state_lock:
+			self.audio_track_index = status.track_ids.index(status.current_track) + 1
+			self.audio_track_total = len(status.track_ids)
+			self.audio_track_source = 'native'
+			self.is_paused = status.state == 'paused'
+
+	audio_track_switch_timeout = 2.5
+	audio_track_reopen_timeout = 5
 
 	@serialized_playback
 	def next_audio_track(self):
@@ -883,14 +1050,59 @@ class Karaoke:
 			if self.switchingSong or not self.is_file_playing():
 				return False
 			file_path = self.now_playing_filename
-		_, track_ids, source = self.vlcclient.get_audio_track_info(file_path=file_path)
-		if len(track_ids) <= 1:
-			return False
-		with self.state_lock:
-			current_index = self.audio_track_index if 1 <= self.audio_track_index <= len(track_ids) else self._get_default_audio_track_index(track_ids)
-			next_index = (current_index % len(track_ids)) + 1
-			self.audio_track_source = source or 'unknown'
-		return self.reload_current_track(audio_track_index=next_index)
+			generation = self.vlcclient.playback_generation
+			self.switchingSong = True
+		try:
+			read_deadline = time.monotonic() + 1
+			while True:
+				original = self._read_audio_playback(generation, read_deadline)
+				if original is not None and original.current_track in original.track_ids:
+					break
+				if generation != self.vlcclient.playback_generation or not self.is_file_playing():
+					return False
+				remaining = read_deadline - time.monotonic()
+				if remaining <= 0:
+					break
+				time.sleep(min(0.1, remaining))
+			if original is None or original.current_track not in original.track_ids:
+				raise vlcclient.PlaybackError("VLC is not reporting the active audio track. The track was not changed.")
+			if len(original.track_ids) <= 1:
+				return False
+			next_index = (original.track_ids.index(original.current_track) + 1) % len(original.track_ids)
+			track_id = original.track_ids[next_index]
+			switch_started = time.monotonic()
+			deadline = switch_started + self.audio_track_switch_timeout
+			self.vlcclient.set_audio_track(track_id, deadline=min(deadline, switch_started + 1))
+			status = self._wait_for_audio_track(generation, original, track_id, switch_started, deadline)
+			if status is not None:
+				self._record_audio_playback(status)
+				return True
+			if generation != self.vlcclient.playback_generation:
+				return False
+			# A naturally completed song needs no restart.
+			elapsed = time.monotonic() - switch_started
+			if (original.state == 'playing' and original.length > 0 and not self.is_file_playing()
+					and original.position + elapsed * original.rate >= original.length - 0.25):
+				return False
+			logging.warning("VLC did not confirm playback on audio track %s. Reopening this song once.", track_id)
+			status = self._reopen_with_audio_track(file_path, original, track_id)
+			if status is not None:
+				self._record_audio_playback(status)
+				return True
+			if not getattr(self, 'running', True):
+				return False
+			status = self._reopen_with_audio_track(file_path, original, original.current_track)
+			if status is not None:
+				self._record_audio_playback(status)
+				raise vlcclient.PlaybackError("VLC could not switch audio tracks. The previous track was restored.")
+			if self.is_file_playing():
+				self.vlcclient.kill()
+			raise vlcclient.PlaybackError("VLC could not switch audio tracks or confirm playback on the previous track.")
+		finally:
+			with self.state_lock:
+				self.switchingSong = False
+				self.status_dirty = True
+				self.event_dirty.set()
 
 	@synchronized_state
 	def enforce_audio_track(self):
@@ -1018,6 +1230,8 @@ class Karaoke:
 	def get_mp3_volume(self, filename):
 		"""Estimate relative loudness on demand, without hashing or loading PCM."""
 		try:
+			if self.song2vol is None:
+				self.song2vol = self.load_volume_cache()
 			path_key = self.delay_key(filename)
 			stat = os.stat(filename)
 			cached = self.song2vol.get(path_key, {})
@@ -1077,32 +1291,59 @@ class Karaoke:
 			self.status_dirty = True
 		return str(self.logical_volume)
 
+	def load_initial_delays(self):
+		pending = self._initial_delay_settings
+		if pending is None:
+			return
+		filename, auto = pending
+		delays = {}
+		try:
+			delays = self.read_delay_settings(filename)
+		except FileNotFoundError:
+			if auto:
+				filename = None
+		except (OSError, ValueError, SyntaxError, RecursionError) as exc:
+			logging.warning('Could not load delay settings %s: %s', filename, exc)
+			if auto and isinstance(exc, OSError):
+				filename = None
+		with self.state_lock:
+			if self._initial_delay_settings is pending:
+				self.save_delays = filename
+				self.delays = {**delays, **self.delays}
+				self._initial_delay_settings = None
+		self._initial_delays_ready.set()
+
+	def read_delay_settings(self, filename):
+		with open(filename, encoding='utf-8') as stream:
+			content = stream.read()
+		try:
+			data = json.loads(content)
+		except json.JSONDecodeError:
+			data = ast.literal_eval(content)
+		if not isinstance(data, dict):
+			raise ValueError('Delay settings must be an object')
+		delays = {}
+		for path, settings in data.items():
+			if not isinstance(path, str) or not isinstance(settings, dict):
+				continue
+			valid = {}
+			for key in ('audio_delay', 'subtitle_delay'):
+				try:
+					value = float(settings[key])
+					if math.isfinite(value):
+						valid[key] = value
+				except (KeyError, TypeError, ValueError, OverflowError):
+					pass
+			if isinstance(settings.get('show_subtitle'), bool):
+				valid['show_subtitle'] = settings['show_subtitle']
+			delays[path] = valid
+		return delays
+
 	def init_save_delays(self):
 		self.delays_dirty = False
 		self.delays = {}
 		try:
-			with open(self.save_delays, encoding='utf-8') as stream:
-				content = stream.read()
-			try:
-				data = json.loads(content)
-			except json.JSONDecodeError:
-				data = ast.literal_eval(content)
-			if not isinstance(data, dict):
-				raise ValueError('Delay settings must be an object')
-			for path, settings in data.items():
-				if not isinstance(path, str) or not isinstance(settings, dict):
-					continue
-				valid = {}
-				for key in ('audio_delay', 'subtitle_delay'):
-					try:
-						value = float(settings[key])
-						if math.isfinite(value):
-							valid[key] = value
-					except (KeyError, TypeError, ValueError):
-						pass
-				if isinstance(settings.get('show_subtitle'), bool):
-					valid['show_subtitle'] = settings['show_subtitle']
-				self.delays[path] = valid
+			self.delays = self.read_delay_settings(self.save_delays)
 		except FileNotFoundError:
 			self.delays_dirty = True
 			self.auto_save_delays()
@@ -1111,9 +1352,13 @@ class Karaoke:
 
 	@synchronized_state
 	def set_save_delays(self, state):
-		if state != bool(self.save_delays):
+		pending = getattr(self, '_initial_delay_settings', None)
+		self._initial_delay_settings = None
+		if pending:
+			self._initial_delays_ready.set()
+		if pending or state != bool(self.save_delays):
 			if state:
-				self.save_delays = self.dft_delays_file
+				self.save_delays = self.save_delays or self.dft_delays_file
 				self.init_save_delays()
 			else:
 				self.auto_save_delays()

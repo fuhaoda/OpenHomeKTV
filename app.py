@@ -495,7 +495,7 @@ def render_browse(template_name, use_sort_cookie=False):
 	by_date = sort_mode == 'date'
 	# One catalog reference gives each request a consistent snapshot, even while
 	# a Refresh builds and publishes the next catalog in another thread.
-	catalog = K.song_catalog
+	catalog, catalog_status = K.catalog_snapshot()
 	songs = catalog.select(query=query, letter=letter, by_date=by_date)
 	found = len(songs)
 	results_per_page = 200
@@ -512,6 +512,7 @@ def render_browse(template_name, use_sort_cookie=False):
 		sort_order='Date' if by_date else 'Alphabetical',
 		sort_order_text=getString2(99 if by_date else 100), letter=letter,
 		title=getString2(98), songs=songs[start_index:start_index + results_per_page],
+		catalog_status=catalog_status,
 	)
 
 
@@ -621,11 +622,20 @@ def f_info():
 		save_delays = bool(K.save_delays)
 	)
 
-# Delay system commands to allow redirect to render first
 @app.route("/refresh")
 def refresh():
-	K.get_available_songs()
+	K.request_catalog_refresh()
+	if request.headers.get('X-Requested-With') == 'XMLHttpRequest':
+		return '', 202
 	return redirect(url_for("browse"))
+
+
+@app.route('/catalog_status')
+def catalog_status():
+	_, status = K.catalog_snapshot()
+	response = jsonify(status)
+	response.headers['Cache-Control'] = 'no-store'
+	return response
 
 
 def get_default_media_dir():
@@ -792,24 +802,15 @@ if __name__ == "__main__":
 		sys.exit(1)
 
 	# setup/create default media directory if necessary
-	use_default_media_dir = False
 	if not args.media_paths:
 		args.media_paths = [default_media_dir]
-		use_default_media_dir = True
+		os.makedirs(default_media_dir, exist_ok=True)
 	primary_media = os.path.abspath(os.path.expanduser(args.media_paths[0]))
-	if not os.path.exists(primary_media):
-		if use_default_media_dir:
-			print(getString(47) + primary_media)
-			os.makedirs(primary_media)
-		else:
-			print("Media path not found: " + primary_media)
 	args.library_root = primary_media
 
 	# determine whether to save/load delays
 	args.dft_delays_file = os.path.join(args.library_root, '.delays')
-	if args.save_delays == 'auto':
-		args.save_delays = args.dft_delays_file if os.path.exists(args.dft_delays_file) else None
-	elif args.save_delays == 'yes':
+	if args.save_delays == 'yes':
 		args.save_delays = args.dft_delays_file
 	elif args.save_delays == 'no':
 		args.save_delays = None
@@ -817,9 +818,12 @@ if __name__ == "__main__":
 	# Configure karaoke process
 	os.K = K = Karaoke(args)
 	signal.signal(signal.SIGTERM, lambda signum, frame: K.stop())
+	if K.song_catalog.scanned_at is None:
+		K.request_catalog_refresh()
 
 	threading.Thread(target=lambda:app.run(host='0.0.0.0', port=args.port, threaded = True)).start()
 
+	threading.Thread(target=K.load_initial_delays, daemon=True, name='load-delay-settings').start()
 	threading.Thread(target=status_thread, daemon=True).start()
 
 	K.run()

@@ -1,12 +1,33 @@
 import os, sys, re, random, shutil
 import string, logging, time, math
-import subprocess, zipfile, threading
+import subprocess, zipfile, threading, tempfile
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import requests
 
 from lib.get_platform import *
 from types import SimpleNamespace
+
+
+_VLC_AUDIO_STATUS = '''<?vlc
+  local ok, current, tracks = pcall(function()
+    local input = vlc.object.input()
+    if input then
+      return vlc.var.get(input, "audio-es"), vlc.var.get_list(input, "audio-es")
+    end
+  end)
+  if ok and type(current) == "number" and type(tracks) == "table" then
+    print("<audiotrack>" .. current .. "</audiotrack><audio>")
+    for _, id in ipairs(tracks) do
+      if type(id) == "number" and id >= 0 then
+        print('<track id="' .. id .. '" />')
+      end
+    end
+    print("</audio>")
+  end
+?>
+'''
 
 
 class PlaybackError(RuntimeError):
@@ -102,10 +123,13 @@ class VLCClient:
 
 		self.volume_offset = 10
 		self.process = None
+		self._http_source = None
 		self.last_status_text = ""
 		self.last_status_time = 0.0
 		self.current_file_path = None
 		self._status_lock = threading.RLock()
+		self._status_request_sequence = 0
+		self._cached_status_sequence = 0
 		self.playback_generation = 0
 		self.audio_track_cache = {}
 		self._audio_probe_failed_at = {}
@@ -172,26 +196,75 @@ class VLCClient:
 			for info in root.findall('.//info')
 		)
 
-	def _discard_process(self):
+	def _prepare_http_source(self):
+		"""Add live VLC track IDs to its existing authenticated status response."""
+		try:
+			executable = Path(shutil.which(self.path) or self.path).resolve(strict=True)
+		except (OSError, RuntimeError):
+			return None
+		base = executable.parent
+		data_dirs = [base, base / 'share', base.parent / 'share' / 'vlc']
+		if os.environ.get('VLC_DATA_PATH'):
+			data_dirs.insert(0, Path(os.environ['VLC_DATA_PATH']))
+
+		# VLC 3's bundled status template does not include the active audio ES.
+		# Copy the installed template into a private temporary directory so that
+		# VLC's original commands and status fields remain available.
+		for directory in data_dirs:
+			installed = directory / 'lua' / 'http' / 'requests' / 'status.xml'
+			try:
+				status = installed.read_text(encoding='utf-8')
+			except (OSError, UnicodeError):
+				continue
+			if not status.rstrip().endswith('</root>') or 'httprequests.processcommands()' not in status:
+				continue
+			private_source = None
+			try:
+				private_source = tempfile.TemporaryDirectory(prefix='openhomektv-vlc-')
+				request_dir = Path(private_source.name) / 'requests'
+				request_dir.mkdir()
+				end = status.rindex('</root>')
+				(request_dir / 'status.xml').write_text(
+					status[:end] + _VLC_AUDIO_STATUS + status[end:], encoding='utf-8'
+				)
+				return private_source
+			except OSError:
+				if private_source is not None:
+					try:
+						private_source.cleanup()
+					except OSError:
+						logging.debug('VLC audio status directory cleanup failed', exc_info=True)
+				logging.debug('VLC audio status template could not be prepared', exc_info=True)
+				return None
+		return None
+
+	def _discard_process(self, deadline=None):
 		"""Bound cleanup as well as startup; reap a failed child when possible."""
 		process = self.process
-		if process is None:
-			return
-		try:
-			if process.poll() is None:
-				process.kill()
-			process.wait(timeout=1)
-		except (OSError, subprocess.TimeoutExpired):
-			logging.debug("VLC process cleanup did not complete", exc_info=True)
-		finally:
-			if getattr(process, 'stdin', None) is not None:
-				try:
-					process.stdin.close()
-				except OSError:
-					pass
-			self.process = None
+		if process is not None:
+			try:
+				if process.poll() is None:
+					process.kill()
+				timeout = 1 if deadline is None else max(0, min(1, deadline - time.monotonic()))
+				process.wait(timeout=timeout)
+			except (OSError, subprocess.TimeoutExpired):
+				logging.debug("VLC process cleanup did not complete", exc_info=True)
+			finally:
+				if getattr(process, 'stdin', None) is not None:
+					try:
+						process.stdin.close()
+					except OSError:
+						pass
+				self.process = None
+		http_source = getattr(self, '_http_source', None)
+		if http_source is not None:
+			self._http_source = None
+			try:
+				http_source.cleanup()
+			except OSError:
+				logging.debug('VLC audio status directory cleanup failed', exc_info=True)
 
-	def play_file(self, file_path, volume, params=None):
+	def play_file(self, file_path, volume, params=None, *, deadline=None):
 		params = list(params or [])
 		try:
 			numeric_volume = float(volume)
@@ -202,28 +275,37 @@ class VLCClient:
 		except (TypeError, ValueError, OverflowError) as exc:
 			raise PlaybackError("Invalid VLC volume: %r" % (volume,)) from exc
 
+		now = time.monotonic()
+		stop_timeout = 2 if deadline is None else 0.25
+		deadline = now + self.startup_timeout if deadline is None else min(deadline, now + self.startup_timeout)
+		if now >= deadline:
+			raise PlaybackError("VLC startup timed out: %s" % file_path)
 		with self._status_lock:
 			self.playback_generation = getattr(self, 'playback_generation', 0) + 1
 			generation = self.playback_generation
 			self.is_transposing = True
-		deadline = time.monotonic() + self.startup_timeout
 		try:
 			file_path = self.process_file(file_path)
 			if self._process_running():
 				logging.debug("Stopping previous VLC process before playback")
-				self.command("pl_stop", save_status=False, deadline=min(deadline, time.monotonic() + 2), max_attempts=1)
+				stop_deadline = min(deadline, time.monotonic() + stop_timeout)
+				self.command("pl_stop", save_status=False, deadline=stop_deadline, max_attempts=1)
 				try:
-					self.process.wait(timeout=max(0.01, min(2, deadline - time.monotonic())))
+					self.process.wait(timeout=max(0, stop_deadline - time.monotonic()))
 				except subprocess.TimeoutExpired:
 					pass
-			self._discard_process()
+			self._discard_process(deadline)
 			self.current_file_path = None
 			self.last_status_text = ""
 			self.last_status_time = 0.0
-			command = self.cmd_base + params + [file_path]
+			self._http_source = self._prepare_http_source()
+			http_params = ['--http-src', self._http_source.name] if self._http_source is not None else []
+			command = self.cmd_base + http_params + params + [file_path]
 			if self.platform == 'osx' and not getattr(getattr(os, 'K', None), 'full_screen', True):
 				command = [arg for arg in command if arg not in ('--fullscreen', '--macosx-nativefullscreenmode')]
 			logging.debug("Starting VLC for %s", file_path)
+			if time.monotonic() >= deadline:
+				raise PlaybackError("VLC startup timed out: %s" % file_path)
 			self.process = subprocess.Popen(command, stdin=subprocess.PIPE)
 			expected_state = 'paused' if '--start-paused' in params else 'playing'
 
@@ -264,10 +346,11 @@ class VLCClient:
 				getattr(self, '_audio_probe_failed_at', {}).pop(self._media_key(file_path), None)
 				self.last_status_text = xml
 				self.last_status_time = cache_time
+				self._cached_status_sequence = self._status_request_sequence
 			return xml
 		except Exception as exc:
 			if self.playback_generation == generation:
-				self._discard_process()
+				self._discard_process(deadline)
 				self.current_file_path = None
 				self.last_status_text = ""
 				self.last_status_time = 0.0
@@ -278,7 +361,7 @@ class VLCClient:
 			if self.playback_generation == generation:
 				self.is_transposing = False
 
-	def play_file_transpose(self, file_path, semitones, volume, extra_params = []):
+	def play_file_transpose(self, file_path, semitones, volume, extra_params=None, *, deadline=None):
 		# --speex-resampler-quality=<integer [0 .. 10]>
 		#  Resampling quality (0 = worst and fastest, 10 = best and slowest).
 
@@ -308,7 +391,7 @@ class VLCClient:
 		]
 
 		logging.debug("Transposing file...")
-		return self.play_file(file_path, volume, params + extra_params)
+		return self.play_file(file_path, volume, params + list(extra_params or ()), deadline=deadline)
 
 	def command(self, command='', save_status=True, deadline=None, max_attempts=3):
 		token = self._playback_token()
@@ -317,8 +400,11 @@ class VLCClient:
 			return SimpleNamespace(text=self.last_status_text, status_code=500)
 		last_exc = None
 		for attempt in range(max_attempts):
-			if not self._same_playback(token):
-				return SimpleNamespace(text='', status_code=409)
+			with self._status_lock:
+				if not self._same_playback(token):
+					return SimpleNamespace(text='', status_code=409)
+				self._status_request_sequence += 1
+				request_sequence = self._status_request_sequence
 			if deadline is not None and time.monotonic() >= deadline:
 				break
 			try:
@@ -339,9 +425,10 @@ class VLCClient:
 				with self._status_lock:
 					if not self._same_playback(token):
 						return SimpleNamespace(text='', status_code=409)
-					if valid_status and not self.is_transposing:
+					if valid_status and not self.is_transposing and request_sequence > self._cached_status_sequence:
 						self.last_status_text = response.text
 						self.last_status_time = cache_time
+						self._cached_status_sequence = request_sequence
 				return response
 			except requests.RequestException as exc:
 				if not self._same_playback(token):
@@ -393,6 +480,31 @@ class VLCClient:
 			return {key: self.cast_float(self.get_val_xml(xml, key)) for key in ['position', 'length', 'volume', 'time', 'audiodelay', 'state', 'subtitledelay', 'rate']}
 		except:
 			return {}
+
+	def get_native_audio_tracks(self, xml=None, *, deadline=None):
+		"""Read the selected track and selectable VLC IDs from one live status."""
+		token = None
+		if xml is None:
+			token = self._playback_token()
+			response = self.command(save_status=False, deadline=deadline, max_attempts=1)
+			if response.status_code != 200:
+				return None
+			xml = response.text
+		try:
+			root = ET.fromstring(xml)
+			audio = root.find('audio')
+			if root.tag != 'root' or audio is None:
+				return None
+			current = int(root.findtext('audiotrack'))
+			ids = [int(track.get('id')) for track in audio.findall('track')]
+		except (ET.ParseError, TypeError, ValueError):
+			return None
+		ids = list(dict.fromkeys(track_id for track_id in ids if track_id >= 0))
+		if current != -1 and current not in ids:
+			return None
+		if token is not None and not self._same_playback(token):
+			return None
+		return current, ids
 
 	def probe_audio_track_ids(self, track_count, current_id=None):
 		if not track_count or track_count <= 1:
@@ -622,8 +734,8 @@ class VLCClient:
 	def playspeed_set(self, value):
 		return self.command(f"rate&val={value}")
 
-	def set_audio_track(self, track_id):
-		return self.command(f"audio_track&val={track_id}")
+	def set_audio_track(self, track_id, *, deadline=None):
+		return self.command(f"audio_track&val={track_id}", deadline=deadline, max_attempts=1 if deadline is not None else 3)
 
 	def kill(self):
 		with self._status_lock:

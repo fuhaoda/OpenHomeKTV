@@ -14,12 +14,13 @@ def media_title(file_path, strip_suffix=True):
     return title or stem or basename or 'Untitled'
 
 
-def iter_media_files(media_dir, seen_directories=None):
+def iter_media_files(media_dir, seen_directories=None, *, on_error=None):
     """Yield videos, sharing visited directories across roots to avoid overlap.
 
     Directory entries reuse file-type metadata where the filesystem supplies it,
     avoiding extra stat calls. Resolve only each configured root, rather than
     every video path, to reduce metadata lookups for large network libraries.
+    Call on_error for incomplete scans so callers can retain a good snapshot.
     """
     if seen_directories is None:
         seen_directories = set()
@@ -45,5 +46,9 @@ def iter_media_files(media_dir, seen_directories=None):
                             yield entry.path
                     except OSError as exc:
                         logging.warning("Unable to read media entry %s: %s", entry.path, exc)
+                        if on_error is not None:
+                            on_error()
         except OSError as exc:
             logging.warning("Unable to scan media directory %s: %s", directory, exc)
+            if on_error is not None:
+                on_error()

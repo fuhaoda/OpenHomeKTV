@@ -25,33 +25,46 @@ class DummyPlayer:
         self.rate = 1.0
         self.track_ids = [1, 2]
         self.current_track = 2
+        self.playback_generation = 0
+        self.position_increment = 0
         self.starts = []
+        self.track_changes = []
         self.kills = 0
 
     def xml(self):
         return (
             "<root><information><category name='Stream 0'><info name='Type'>Video</info></category></information>"
             f"<volume>{self.volume}</volume><state>{'paused' if self.paused else 'playing'}</state>"
-            f"<time>{self.time}</time><rate>{self.rate}</rate></root>"
+            f"<time>{self.time}</time><length>100</length><position>{self.time / 100}</position>"
+            f"<rate>{self.rate}</rate></root>"
         )
 
-    def play_file(self, path, volume, params):
+    def play_file(self, path, volume, params, *, deadline=None):
         self.starts.append((path, volume, list(params)))
+        self.playback_generation += 1
         self.running = True
         self.volume = volume
         self.paused = '--start-paused' in params
+        if self.current_track not in self.track_ids:
+            self.current_track = self.track_ids[0]
         for parameter in params:
             if parameter.startswith('--audio-track-id='):
                 self.current_track = int(parameter.split('=', 1)[1])
+            if parameter.startswith('--start-time='):
+                self.time = float(parameter.split('=', 1)[1])
         return self.xml()
 
-    def play_file_transpose(self, path, semitones, volume, params):
-        return self.play_file(path, volume, params)
+    def play_file_transpose(self, path, semitones, volume, params, *, deadline=None):
+        return self.play_file(path, volume, params, deadline=deadline)
 
     def is_running(self):
         return self.running
 
-    def command(self, command='', save_status=True):
+    def command(self, command='', save_status=True, *, deadline=None, max_attempts=3):
+        if command.startswith('seek&val='):
+            self.time = float(command.split('=', 1)[1])
+        if self.running and not self.paused:
+            self.time += self.position_increment
         return SimpleNamespace(text=self.xml(), status_code=200)
 
     def get_info_xml(self, xml=None):
@@ -63,11 +76,20 @@ class DummyPlayer:
     def get_audio_track_info(self, xml=None, file_path=None):
         return self.current_track, list(self.track_ids), 'test'
 
+    def get_native_audio_tracks(self, xml=None, *, deadline=None):
+        return self.current_track, list(self.track_ids)
+
+    def set_audio_track(self, track_id, *, deadline=None):
+        self.track_changes.append(track_id)
+        self.current_track = track_id
+        return SimpleNamespace(text=self.xml(), status_code=200)
+
     def stop(self):
         self.running = False
 
     def kill(self):
         self.kills += 1
+        self.playback_generation += 1
         self.running = False
 
     def pause(self):
@@ -144,8 +166,11 @@ class KaraokeTests(unittest.TestCase):
         self.assertTrue(self.k.play_file(self.first))
 
     def test_successful_start_selects_second_track_and_finishes_transition(self):
+        self.k.vlcclient.current_track = 1
         self.start()
-        self.assertIn('--audio-track-id=2', self.k.vlcclient.starts[-1][2])
+        self.assertNotIn('--audio-track-id=2', self.k.vlcclient.starts[-1][2])
+        self.assertEqual(self.k.vlcclient.track_changes, [2])
+        self.assertEqual(len(self.k.vlcclient.starts), 1)
         self.assertEqual(self.k.audio_track_index, 2)
         self.assertEqual(self.k.now_playing_filename, self.first)
         self.assertFalse(self.k.switchingSong)
@@ -157,18 +182,41 @@ class KaraokeTests(unittest.TestCase):
         self.assertEqual(self.k.vlcclient.starts[0][1], 250)
         self.assertEqual(self.k.volume, 250)
 
-    def test_postlaunch_audio_metadata_applies_preferred_track_not_just_label(self):
+    def test_legacy_player_start_can_apply_preferred_track_after_launch(self):
         self.k.vlcclient.current_track = 1
-        def tracks(xml=None, file_path=None):
-            if not self.k.vlcclient.running:
-                return None, [], 'unknown'
-            return self.k.vlcclient.current_track, [1, 2], 'xml'
-        self.k.vlcclient.get_audio_track_info = tracks
+        self.k.vlcclient.get_native_audio_tracks = lambda xml: None
         self.start()
         self.assertEqual(len(self.k.vlcclient.starts), 2)
         self.assertNotIn('--audio-track-id=2', self.k.vlcclient.starts[0][2])
         self.assertIn('--audio-track-id=2', self.k.vlcclient.starts[1][2])
         self.assertEqual(self.k.vlcclient.current_track, 2)
+        self.assertEqual(self.k.audio_track_index, 2)
+
+    def test_default_track_label_remains_current_when_live_selection_is_rejected(self):
+        player = self.k.vlcclient
+        player.current_track = 1
+        player.set_audio_track = Mock(return_value=SimpleNamespace(status_code=200))
+        self.start()
+        self.assertEqual(len(player.starts), 1)
+        self.assertEqual(player.current_track, 1)
+        self.assertEqual(self.k.audio_track_index, 1)
+
+    def test_default_tracks_wait_for_demuxer_to_finish_listing_audio(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        player.current_track = 1
+        player.track_ids = [1]
+        player.time = 0
+        status = player.command
+
+        def list_tracks(*args, **kwargs):
+            player.track_ids = [1, 2]
+            return status(*args, **kwargs)
+
+        player.command = list_tracks
+        self.start()
+        self.assertEqual(len(player.starts), 1)
+        self.assertEqual(player.track_changes, [2])
         self.assertEqual(self.k.audio_track_index, 2)
 
     def test_paused_reload_and_transpose_preserve_pause_and_position(self):
@@ -185,10 +233,196 @@ class KaraokeTests(unittest.TestCase):
     def test_paused_audio_switch_changes_track_without_resuming(self):
         self.start()
         self.k.pause()
+        self.k.is_paused = False  # trust VLC rather than stale app state
         self.assertTrue(self.k.next_audio_track())
         self.assertEqual(self.k.audio_track_index, 1)
-        self.assertIn('--audio-track-id=1', self.k.vlcclient.starts[-1][2])
+        self.assertEqual(len(self.k.vlcclient.starts), 1)
+        self.assertEqual(self.k.vlcclient.track_changes, [1])
+        self.assertEqual(self.k.vlcclient.time, 42)
         self.assertTrue(self.k.is_paused)
+        self.assertTrue(self.k.vlcclient.paused)
+
+    def use_audio_switch_test_clock(self):
+        now = 0.0
+
+        def monotonic():
+            return now
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        clock = patch('karaoke.time', SimpleNamespace(monotonic=monotonic, sleep=sleep))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_playing_audio_switch_uses_live_nonconsecutive_ids_without_restarting(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        player.track_ids = [257, 259, 270]
+        self.start()
+        self.assertEqual(player.track_changes, [259])
+        player.track_changes.clear()
+        self.k.audio_track_index = 1  # VLC is actually on 259
+        player.position_increment = 0.12
+        self.assertTrue(self.k.next_audio_track())
+        self.assertEqual(self.k.audio_track_index, 3)
+        self.assertEqual(player.track_changes, [270])
+        self.assertEqual(player.playback_generation, 1)
+        self.assertEqual(len(player.starts), 1)
+        self.assertTrue(player.running)
+        self.assertGreater(player.time, 42.3)
+
+    def test_stalled_switch_reopens_once_with_same_song_settings(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        self.start()
+        self.k.now_playing_user = 'Singer'
+        self.k.audio_delay = 0.2
+        self.k.subtitle_delay = 0.3
+        self.k.show_subtitle = False
+        self.k.play_speed = 1.25
+        self.k.now_playing_transpose = 3
+        self.k.normalize_vol = True
+        self.k.get_mp3_volume = Mock(side_effect=AssertionError('normalization repeated'))
+        original_transpose = player.play_file_transpose
+
+        def reopen(path, semitones, volume, params, *, deadline=None):
+            self.assertEqual(semitones, 3)
+            self.assertIsNotNone(deadline)
+            player.position_increment = 0.12
+            return original_transpose(path, semitones, volume, params, deadline=deadline)
+
+        player.play_file_transpose = reopen
+        self.assertTrue(self.k.next_audio_track())
+        self.assertEqual(player.track_changes, [1])
+        self.assertEqual(len(player.starts), 2)
+        path, volume, params = player.starts[-1]
+        self.assertEqual(path, self.first)
+        self.assertEqual(volume, 80)
+        self.assertCountEqual(params, ['--start-time=42.0', '--audio-desync=200.0', '--sub-delay=3.0',
+                                      '--sub-track=-1', '--audio-track-id=1', '--rate=1.25'])
+        self.assertEqual(self.k.now_playing_user, 'Singer')
+        self.assertEqual(self.k.audio_track_index, 1)
+        self.assertTrue(player.running)
+
+    def test_paused_switch_can_reopen_at_the_same_position_when_command_is_ignored(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        self.start()
+        self.k.pause()
+        original_generation = player.playback_generation
+        original_switch = player.set_audio_track
+        original_play = player.play_file
+
+        def ignore_on_original_process(track_id, **kwargs):
+            if player.playback_generation == original_generation:
+                return SimpleNamespace(status_code=200)
+            return original_switch(track_id, **kwargs)
+
+        def ignore_paused_start_position_and_track(*args, **kwargs):
+            original_play(*args, **kwargs)
+            player.time = 0
+            player.current_track = -1
+            return player.xml()
+
+        player.set_audio_track = ignore_on_original_process
+        player.play_file = ignore_paused_start_position_and_track
+        self.assertTrue(self.k.next_audio_track())
+        self.assertEqual(len(player.starts), 2)
+        self.assertCountEqual(player.starts[-1][2], ['--start-time=42.0', '--start-paused',
+                                                   '--sub-track=0', '--audio-track-id=1'])
+        self.assertEqual(player.current_track, 1)
+        self.assertTrue(player.paused)
+        self.assertEqual(player.time, 42)
+
+    def test_unavailable_target_restores_original_and_reports_failure(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        self.start()
+        self.k.now_playing_user = 'Singer'
+        self.assertTrue(self.k.enqueue(self.second, 'Next'))
+        original_play = player.play_file
+
+        def reopen(path, volume, params, *, deadline=None):
+            if '--audio-track-id=1' in params:
+                player.playback_generation += 1
+                player.running = False
+                raise PlaybackError('target could not start')
+            player.position_increment = 0.12
+            return original_play(path, volume, params, deadline=deadline)
+
+        player.play_file = Mock(side_effect=reopen)
+        with self.assertRaisesRegex(PlaybackError, 'previous track was restored'):
+            self.k.next_audio_track()
+        self.assertEqual(player.play_file.call_count, 2)
+        self.assertEqual(len(player.starts), 2)
+        self.assertEqual(player.current_track, 2)
+        self.assertEqual(self.k.audio_track_index, 2)
+        self.assertEqual(self.k.now_playing_filename, self.first)
+        self.assertEqual(self.k.now_playing_user, 'Singer')
+        self.assertEqual(self.k.queue[0]['file'], self.second)
+        self.assertTrue(player.running)
+        self.assertGreater(player.time, 42.3)
+        self.assertFalse(self.k.switchingSong)
+
+    def test_cached_or_unverified_audio_status_cannot_trigger_a_track_change(self):
+        self.use_audio_switch_test_clock()
+        self.start()
+        player = self.k.vlcclient
+        with patch.object(player, 'command', return_value=SimpleNamespace(text=player.xml(), status_code=500)):
+            with self.assertRaisesRegex(PlaybackError, 'not reporting the active audio track'):
+                self.k.next_audio_track()
+        with patch.object(player, 'get_native_audio_tracks', return_value=None):
+            with self.assertRaisesRegex(PlaybackError, 'not reporting the active audio track'):
+                self.k.next_audio_track()
+        self.assertEqual(player.track_changes, [])
+        self.assertEqual(len(player.starts), 1)
+        self.assertTrue(player.running)
+        self.assertFalse(self.k.switchingSong)
+
+    def test_audio_switch_retries_while_the_active_track_is_temporarily_unavailable(self):
+        self.use_audio_switch_test_clock()
+        self.start()
+        player = self.k.vlcclient
+        current_tracks = player.get_native_audio_tracks
+        player.position_increment = 0.12
+        reports = iter([(-1, player.track_ids), None])
+        player.get_native_audio_tracks = lambda xml: next(reports, current_tracks(xml))
+        self.assertTrue(self.k.next_audio_track())
+        self.assertEqual(player.track_changes, [1])
+        self.assertEqual(len(player.starts), 1)
+
+    def test_when_both_reopens_stall_the_queue_can_move_past_the_failed_song(self):
+        self.use_audio_switch_test_clock()
+        self.start()
+        self.k.now_playing_user = 'Singer'
+        player = self.k.vlcclient
+        self.assertTrue(self.k.enqueue(self.second, 'Next'))
+        with self.assertRaisesRegex(PlaybackError, 'or confirm playback on the previous track'):
+            self.k.next_audio_track()
+        self.assertFalse(player.running)
+        self.assertEqual(player.kills, 1)
+        self.assertEqual(len(player.starts), 3)
+        self.assertEqual(self.k.queue[0]['file'], self.second)
+        self.k.handle_run_loop = lambda: setattr(self.k, 'running', False)
+        self.k.run()
+        self.assertEqual(self.k.now_playing_filename, self.second)
+        self.assertEqual(self.k.now_playing_user, 'Next')
+
+    def test_interrupted_track_switch_cannot_restart_a_different_playback_generation(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        self.start()
+
+        def interrupt(*args, **kwargs):
+            player.playback_generation += 1
+            return SimpleNamespace(text=player.xml(), status_code=409)
+
+        player.set_audio_track = interrupt
+        self.assertFalse(self.k.next_audio_track())
+        self.assertEqual(len(player.starts), 1)
+        self.assertFalse(self.k.switchingSong)
 
     def test_subtitle_toggle_reloads_with_explicit_disable(self):
         self.start()

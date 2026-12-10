@@ -31,6 +31,7 @@ body {
 </h1>
 {% endblock %} {% block content %}
 
+{% with catalog_view='home' %}{% include '_catalog_status.html' %}{% endwith %}
 <div class="is-size-4 has-text-warning song-summary" id="now-playing"></div>
 
 <hr class="player-divider"/>

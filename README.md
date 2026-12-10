@@ -29,9 +29,9 @@ mv_path_1=/path/to/another-folder
 ```
 
 Notes:
-- On startup, Browse uses the saved local song list if one exists. The app scans the configured folders recursively in the background when building a new list or when you use Refresh. You only need to list the parent folder: `/KTV/Artist/Album/song.mkv` is found when `/KTV` is configured.
+- On startup, a saved song list with songs is available immediately. If the saved list is missing or empty, the app scans the configured folders in the background and shows discovery progress on Home, Browse, and Info. The same scan runs when you use Refresh. You only need to list the parent folder: `/KTV/Artist/Album/song.mkv` is found when `/KTV` is configured.
 - A failed scan keeps the last complete list. Use Refresh after making changes to the library or reconnecting an unavailable folder. You can keep the app running while it refreshes.
-- The song list is saved under `~/Library/Caches/OpenHomeKTV` on macOS, `$XDG_CACHE_HOME/OpenHomeKTV` or `~/.cache/OpenHomeKTV` on Linux, and `%LOCALAPPDATA%\OpenHomeKTV\Cache` on Windows. Set `OPENHOMEKTV_CACHE_DIR` to use another local folder.
+- The song list is saved as `catalog-*.json` under `~/Library/Caches/OpenHomeKTV` on macOS, `$XDG_CACHE_HOME/OpenHomeKTV` or `~/.cache/OpenHomeKTV` on Linux, and `%LOCALAPPDATA%\OpenHomeKTV\Cache` on Windows. Set `OPENHOMEKTV_CACHE_DIR` to use another local folder. To test a first scan, start the app with an empty cache folder using that setting.
 - Only video extensions are included (case-insensitive): `.mkv`, `.mpg`, `.mpeg`, `.mp4`, `.avi`, `.mov`, `.webm`, `.m4v`, `.wmv`, `.flv`, `.vob`, `.ts`, `.m2ts`. Audio files, ZIP archives, text, HTML, subtitles, and unknown extensions are excluded.
 - Scanning uses filenames and filesystem metadata without opening media files or probing their contents.
 - Hidden files and hidden subfolders are skipped. Directory symlinks are not followed. Unreadable folders are logged and skipped so scanning can continue.
@@ -63,7 +63,7 @@ The UI shows a "Next Audio Track" button and the current track count (for exampl
 - Clicking cycles through tracks: 1 -> 2 -> 3 -> 1 ...
 - If only one track exists, it stays at `1/1` and the button is disabled.
 - On a new song, the second track is selected when available; a single-track file uses track 1.
-- A track change first tries the running VLC process. The app verifies the selected track and playback position, then attempts a bounded reopen and recovery if VLC cannot complete the change in place.
+- A track change first tries the running VLC process. During playback, the app verifies the selected track, playback position, and that VLC is sending new audio buffers to its output. If audio stalls, it tries a seek at the current position before reopening the song or restoring the previous track. If you switch while paused, the audio output check runs when you resume.
 - Switching audio tracks or changing pitch while paused keeps playback paused.
 
 ## Playback and phone controls

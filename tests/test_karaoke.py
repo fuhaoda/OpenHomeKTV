@@ -27,6 +27,8 @@ class DummyPlayer:
         self.current_track = 2
         self.playback_generation = 0
         self.position_increment = 0
+        self.played_audio_buffers = 0
+        self.audio_buffers_increment = 1
         self.starts = []
         self.track_changes = []
         self.kills = 0
@@ -36,7 +38,7 @@ class DummyPlayer:
             "<root><information><category name='Stream 0'><info name='Type'>Video</info></category></information>"
             f"<volume>{self.volume}</volume><state>{'paused' if self.paused else 'playing'}</state>"
             f"<time>{self.time}</time><length>100</length><position>{self.time / 100}</position>"
-            f"<rate>{self.rate}</rate></root>"
+            f"<rate>{self.rate}</rate><stats><playedabuffers>{self.played_audio_buffers}</playedabuffers></stats></root>"
         )
 
     def play_file(self, path, volume, params, *, deadline=None):
@@ -62,9 +64,12 @@ class DummyPlayer:
 
     def command(self, command='', save_status=True, *, deadline=None, max_attempts=3):
         if command.startswith('seek&val='):
-            self.time = float(command.split('=', 1)[1])
+            self.time = float(command.split('=', 1)[1].removesuffix('%25'))
+        if command.startswith('volume&val='):
+            self.volume = float(command.split('=', 1)[1])
         if self.running and not self.paused:
             self.time += self.position_increment
+            self.played_audio_buffers += self.audio_buffers_increment
         return SimpleNamespace(text=self.xml(), status_code=200)
 
     def get_info_xml(self, xml=None):
@@ -272,6 +277,84 @@ class KaraokeTests(unittest.TestCase):
         self.assertEqual(len(player.starts), 1)
         self.assertTrue(player.running)
         self.assertGreater(player.time, 42.3)
+
+    def test_audio_stays_silent_with_moving_video_until_current_position_is_reprimed(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        self.start()
+        player.position_increment = 0.1
+        switch = player.set_audio_track
+        command = player.command
+
+        def drop_new_track_audio(track_id, **kwargs):
+            result = switch(track_id, **kwargs)
+            player.audio_buffers_increment = 0
+            return result
+
+        def recover_on_seek(value='', **kwargs):
+            if value.startswith('seek&val='):
+                player.audio_buffers_increment = 1
+            return command(value, **kwargs)
+
+        player.set_audio_track = drop_new_track_audio
+        player.command = Mock(side_effect=recover_on_seek)
+        self.assertTrue(self.k.next_audio_track())
+        seeks = [args[0] for args, _ in player.command.call_args_list if args and args[0].startswith('seek')]
+        self.assertEqual(len(seeks), 1)
+        self.assertGreater(float(seeks[0].split('=', 1)[1].removesuffix('%25')), 42)
+        self.assertEqual(len(player.starts), 1)
+        self.assertEqual(self.k.audio_track_index, 1)
+
+    def test_track_switch_restores_the_previous_volume_if_vlc_resets_it(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        self.start()
+        player.position_increment = 0.12
+        switch = player.set_audio_track
+
+        def reset_output(track_id, **kwargs):
+            result = switch(track_id, **kwargs)
+            player.volume = 0
+            return result
+
+        player.set_audio_track = reset_output
+        self.assertTrue(self.k.next_audio_track())
+        self.assertEqual(player.volume, 80)
+        self.assertEqual(len(player.starts), 1)
+
+    def test_resuming_after_paused_switch_verifies_audio_and_restores_previous_track(self):
+        self.use_audio_switch_test_clock()
+        player = self.k.vlcclient
+        self.start()
+        self.assertTrue(self.k.pause())
+        self.assertTrue(self.k.next_audio_track())
+        self.assertTrue(self.k.is_paused)
+        self.assertEqual(player.current_track, 1)
+        player.position_increment = 0.1
+        player.audio_buffers_increment = 0
+        play = player.play_file
+
+        def reopen(path, volume, params, *, deadline=None):
+            player.audio_buffers_increment = int('--audio-track-id=2' in params)
+            return play(path, volume, params, deadline=deadline)
+
+        player.play_file = reopen
+        with self.assertRaisesRegex(PlaybackError, 'previous track was restored'):
+            self.k.pause()
+        self.assertFalse(self.k.is_paused)
+        self.assertFalse(player.paused)
+        self.assertIsNone(self.k._audio_resume_fallback)
+        self.assertEqual(player.current_track, 2)
+        self.assertGreater(player.time, 42)
+
+    def test_missing_audio_output_statistics_do_not_trigger_a_track_change(self):
+        self.use_audio_switch_test_clock()
+        self.start()
+        player = self.k.vlcclient
+        player.played_audio_buffers = -100
+        with self.assertRaisesRegex(PlaybackError, 'not reporting audio output'):
+            self.k.next_audio_track()
+        self.assertEqual(player.track_changes, [])
 
     def test_stalled_switch_reopens_once_with_same_song_settings(self):
         self.use_audio_switch_test_clock()

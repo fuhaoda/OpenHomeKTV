@@ -86,15 +86,14 @@ class CatalogCache:
                 seen.add(filename)
         return scanned_at, groups
 
-    def refresh(self, previous):
-        candidate = MediaCatalog(self.media_paths)
+    def refresh(self, previous, *, on_progress=None):
+        candidate = MediaCatalog(self.media_paths, on_progress=on_progress)
         failures = candidate.scan_failures
         if failures:
             # A share can disappear halfway through a recursive scan. Keep the
             # whole previous snapshot so overlapping roots stay consistent too.
-            if previous is not None and previous.media_paths == self.media_paths:
-                if previous.scanned_at is not None or previous.songs:
-                    return CatalogRefresh(previous, failures)
+            if previous is not None and previous.songs and previous.media_paths == self.media_paths:
+                return CatalogRefresh(previous, failures)
         elif candidate.scanned_at is not None:
             self._save(candidate)
         return CatalogRefresh(candidate, failures)

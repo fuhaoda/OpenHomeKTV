@@ -11,7 +11,7 @@ import re
 import tempfile
 from subprocess import check_output
 from collections import *
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
 
 from lib.media import media_title
@@ -51,6 +51,7 @@ class _AudioPlayback:
 	state: str
 	rate: float
 	volume: float | None
+	played_audio_buffers: int | None
 
 
 def synchronized_state(method):
@@ -104,6 +105,7 @@ class Karaoke:
 	audio_track_index = 1
 	audio_track_total = 1
 	audio_track_source = "unknown"
+	_audio_resume_fallback = None
 	is_paused = True
 	firstSongStarted = False
 	switchingSong = False
@@ -403,6 +405,7 @@ class Karaoke:
 		self.catalog_cache = CatalogCache(self.media_paths, cache_dir=cache_dir)
 		self.catalog_refreshing = False
 		self.catalog_failures = ()
+		self.catalog_songs_found = 0
 		self._publish_catalog(self.catalog_cache.load() or MediaCatalog([]))
 
 	def _publish_catalog(self, catalog):
@@ -419,13 +422,15 @@ class Karaoke:
 				'scanned_at': catalog.scanned_at,
 				'failed_roots': len(self.catalog_failures),
 				'song_count': len(catalog.songs),
+				'songs_found': self.catalog_songs_found if self.catalog_refreshing else len(catalog.songs),
 			}
 
-	def request_catalog_refresh(self):
+	def request_catalog_refresh(self, *, if_empty=False):
 		with self.state_lock:
-			if self.catalog_refreshing:
+			if self.catalog_refreshing or (if_empty and self.song_catalog.songs):
 				return
 			self.catalog_refreshing = True
+			self.catalog_songs_found = 0
 			try:
 				threading.Thread(target=self._refresh_catalog, args=(self.song_catalog,),
 				                 daemon=True, name='catalog-refresh').start()
@@ -433,9 +438,13 @@ class Karaoke:
 				self.catalog_refreshing = False
 				raise
 
+	def _record_catalog_progress(self, songs_found):
+		with self.state_lock:
+			self.catalog_songs_found = songs_found
+
 	def _refresh_catalog(self, previous):
 		try:
-			result = self.catalog_cache.refresh(previous)
+			result = self.catalog_cache.refresh(previous, on_progress=self._record_catalog_progress)
 		except Exception:
 			logging.exception('Unable to refresh the song library')
 			with self.state_lock:
@@ -533,6 +542,7 @@ class Karaoke:
 	def play_file(self, file_path, extra_params=None):
 		with self.state_lock:
 			self.switchingSong = True
+			self._audio_resume_fallback = None
 			is_new_media = file_path != self.now_playing_filename
 		try:
 			if is_new_media:
@@ -811,16 +821,44 @@ class Karaoke:
 		return self.reload_current_track()
 
 	@serialized_playback
-	@synchronized_state
 	def pause(self):
-		if self.switchingSong or not self.is_file_playing():
-			return False
-		response = self.vlcclient.play() if self.is_paused else self.vlcclient.pause()
-		if getattr(response, 'status_code', 200) != 200:
-			return False
-		self.is_paused = not self.is_paused
-		self.status_dirty = True
-		return True
+		with self.state_lock:
+			if self.switchingSong or not self.is_file_playing():
+				return False
+			was_paused = self.is_paused
+			fallback_track = self._audio_resume_fallback if was_paused else None
+			file_path = self.now_playing_filename
+			generation = self.vlcclient.playback_generation
+			if fallback_track is not None:
+				self.switchingSong = True
+		try:
+			original = None
+			if fallback_track is not None:
+				original = self._read_audio_playback(generation, time.monotonic() + 0.5)
+			started_at = time.monotonic() if fallback_track is not None else None
+			response = self.vlcclient.play() if was_paused else self.vlcclient.pause()
+			if getattr(response, 'status_code', 200) != 200:
+				return False
+			with self.state_lock:
+				self.is_paused = not was_paused
+				self.status_dirty = True
+			if fallback_track is None:
+				return True
+			if original is None:
+				original = self._read_audio_playback(generation, started_at + 1)
+			if original is None or original.current_track not in original.track_ids:
+				return True
+			target_track = original.current_track
+			previous_track = fallback_track if fallback_track in original.track_ids else target_track
+			original = replace(original, state='playing', current_track=previous_track)
+			return self._confirm_audio_switch(file_path, generation, original, target_track, started_at)
+		finally:
+			if fallback_track is not None:
+				with self.state_lock:
+					if not self.is_paused:
+						self._audio_resume_fallback = None
+					self.switchingSong = False
+					self.event_dirty.set()
 
 	def read_player_number(self, xml, name):
 		try:
@@ -984,29 +1022,67 @@ class Karaoke:
 		current_track, track_ids = tracks
 		rate = self.read_player_number(xml, 'rate') or self.play_speed
 		volume = self.read_player_number(xml, 'volume')
-		return _AudioPlayback(current_track, tuple(track_ids), position, length, state, rate, volume)
+		try:
+			played = int(self.vlcclient.get_val_xml(xml, 'playedabuffers'))
+		except (TypeError, ValueError):
+			played = -1
+		return _AudioPlayback(current_track, tuple(track_ids), position, length, state,
+		                      rate, volume if volume is not None and volume >= 0 else None,
+		                      played if played >= 0 else None)
 
 	def _wait_for_audio_track(self, generation, original, track_id, started_at, deadline):
-		first_position = None
+		first_sample = None
+		can_restore_volume = original.volume is not None
 		while time.monotonic() < deadline and generation == self.vlcclient.playback_generation and self.is_file_playing():
 			status = self._read_audio_playback(generation, deadline)
 			now = time.monotonic()
 			elapsed = now - started_at
 			if status is not None and status.current_track == track_id and track_id in status.track_ids and status.state == original.state:
-				if original.state == 'paused':
+				if original.volume is not None and status.volume != original.volume:
+					# VLC can reset the output volume when it opens the new audio device.
+					if can_restore_volume and status.volume is not None:
+						self.vlcclient.command(f'volume&val={round(original.volume)}', deadline=deadline, max_attempts=1)
+						can_restore_volume = False
+					first_sample = None
+				elif original.state == 'paused':
 					if abs(status.position - original.position) <= 1:
 						return status
-				elif original.position - 1 <= status.position <= original.position + 1 + elapsed * original.rate:
-					if first_position is None or status.position < first_position:
-						first_position, first_time = status.position, now
-					elif now - first_time >= 0.25 and status.position - first_position >= 0.08:
+				elif (elapsed >= 0.2 and status.played_audio_buffers is not None
+						and original.position - 1 <= status.position <= original.position + 1 + elapsed * original.rate):
+					# Sample after selection so the previous track's last buffers cannot
+					# make a silent switch look successful.
+					if (first_sample is None or status.position < first_sample.position
+							or status.played_audio_buffers < first_sample.played_audio_buffers):
+						first_sample, first_time = status, now
+					elif (now - first_time >= 0.25 and status.position - first_sample.position >= 0.08
+							and status.played_audio_buffers > first_sample.played_audio_buffers):
 						return status
 				else:
-					first_position = None
+					first_sample = None
 			else:
-				first_position = None
+				first_sample = None
 			time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 		return None
+
+	def _seek_for_audio_recovery(self, position, length, deadline):
+		# Percentage seeking accepts sub-second positions in VLC's HTTP API.
+		value = f'{100 * position / length:.8f}%25' if length > 0 else str(round(position))
+		return self.vlcclient.command(f'seek&val={value}', deadline=deadline, max_attempts=1)
+
+	def _reprime_audio_track(self, generation, original, track_id):
+		if original.state != 'playing' or not self.is_file_playing():
+			return None
+		started_at = time.monotonic()
+		deadline = started_at + self.audio_track_switch_timeout
+		current = self._read_audio_playback(generation, min(deadline, started_at + 0.5))
+		if (current is None or current.current_track != track_id or current.state != 'playing'
+				or current.length <= 0 or not 0 <= current.position < current.length):
+			return None
+		# Seeking near the current position flushes VLC's decoders and clock.
+		if self._seek_for_audio_recovery(current.position, current.length, deadline).status_code != 200:
+			return None
+		return self._wait_for_audio_track(generation, replace(original, position=current.position),
+		                                 track_id, started_at, deadline)
 
 	def _reopen_with_audio_track(self, file_path, original, track_id):
 		started_at = time.monotonic()
@@ -1029,17 +1105,50 @@ class Karaoke:
 		native_tracks = self.vlcclient.get_native_audio_tracks(xml)
 		if native_tracks is not None and native_tracks[0] != track_id and track_id in native_tracks[1]:
 			self.vlcclient.set_audio_track(track_id, deadline=min(deadline, time.monotonic() + 1))
-		if original.state == 'paused' and round(original.position) > 0:
+		if original.state == 'paused' and original.position > 0:
 			# Some VLC demuxers defer --start-time indefinitely with --start-paused.
-			self.vlcclient.command(f'seek&val={round(original.position)}', deadline=deadline, max_attempts=1)
+			self._seek_for_audio_recovery(original.position, original.length, deadline)
 		return self._wait_for_audio_track(self.vlcclient.playback_generation, original, track_id, started_at, deadline)
 
-	def _record_audio_playback(self, status):
+	def _record_audio_playback(self, status, previous_track):
 		with self.state_lock:
 			self.audio_track_index = status.track_ids.index(status.current_track) + 1
 			self.audio_track_total = len(status.track_ids)
 			self.audio_track_source = 'native'
 			self.is_paused = status.state == 'paused'
+			if self.is_paused and self._audio_resume_fallback is None:
+				self._audio_resume_fallback = previous_track
+
+	def _confirm_audio_switch(self, file_path, generation, original, track_id, started_at):
+		deadline = started_at + self.audio_track_switch_timeout
+		status = self._wait_for_audio_track(generation, original, track_id, started_at, deadline)
+		if status is None and generation == self.vlcclient.playback_generation and original.state == 'playing':
+			status = self._reprime_audio_track(generation, original, track_id)
+		if status is not None:
+			self._record_audio_playback(status, original.current_track)
+			return True
+		if generation != self.vlcclient.playback_generation:
+			return False
+		# A naturally completed song needs no restart.
+		elapsed = time.monotonic() - started_at
+		if (original.state == 'playing' and original.length > 0 and not self.is_file_playing()
+				and original.position + elapsed * original.rate >= original.length - 0.25):
+			return False
+		logging.warning("VLC did not confirm playback on audio track %s. Reopening this song once.", track_id)
+		status = self._reopen_with_audio_track(file_path, original, track_id)
+		if status is not None:
+			self._record_audio_playback(status, original.current_track)
+			return True
+		if not getattr(self, 'running', True):
+			return False
+		if original.current_track != track_id:
+			status = self._reopen_with_audio_track(file_path, original, original.current_track)
+			if status is not None:
+				self._record_audio_playback(status, original.current_track)
+				raise vlcclient.PlaybackError("VLC could not switch audio tracks. The previous track was restored.")
+		if self.is_file_playing():
+			self.vlcclient.kill()
+		raise vlcclient.PlaybackError("VLC could not switch audio tracks or confirm playback on the previous track.")
 
 	audio_track_switch_timeout = 2.5
 	audio_track_reopen_timeout = 5
@@ -1068,36 +1177,13 @@ class Karaoke:
 				raise vlcclient.PlaybackError("VLC is not reporting the active audio track. The track was not changed.")
 			if len(original.track_ids) <= 1:
 				return False
+			if original.state == 'playing' and original.played_audio_buffers is None:
+				raise vlcclient.PlaybackError('VLC is not reporting audio output. The track was not changed.')
 			next_index = (original.track_ids.index(original.current_track) + 1) % len(original.track_ids)
 			track_id = original.track_ids[next_index]
 			switch_started = time.monotonic()
-			deadline = switch_started + self.audio_track_switch_timeout
-			self.vlcclient.set_audio_track(track_id, deadline=min(deadline, switch_started + 1))
-			status = self._wait_for_audio_track(generation, original, track_id, switch_started, deadline)
-			if status is not None:
-				self._record_audio_playback(status)
-				return True
-			if generation != self.vlcclient.playback_generation:
-				return False
-			# A naturally completed song needs no restart.
-			elapsed = time.monotonic() - switch_started
-			if (original.state == 'playing' and original.length > 0 and not self.is_file_playing()
-					and original.position + elapsed * original.rate >= original.length - 0.25):
-				return False
-			logging.warning("VLC did not confirm playback on audio track %s. Reopening this song once.", track_id)
-			status = self._reopen_with_audio_track(file_path, original, track_id)
-			if status is not None:
-				self._record_audio_playback(status)
-				return True
-			if not getattr(self, 'running', True):
-				return False
-			status = self._reopen_with_audio_track(file_path, original, original.current_track)
-			if status is not None:
-				self._record_audio_playback(status)
-				raise vlcclient.PlaybackError("VLC could not switch audio tracks. The previous track was restored.")
-			if self.is_file_playing():
-				self.vlcclient.kill()
-			raise vlcclient.PlaybackError("VLC could not switch audio tracks or confirm playback on the previous track.")
+			self.vlcclient.set_audio_track(track_id, deadline=switch_started + min(self.audio_track_switch_timeout, 1))
+			return self._confirm_audio_switch(file_path, generation, original, track_id, switch_started)
 		finally:
 			with self.state_lock:
 				self.switchingSong = False
@@ -1222,6 +1308,7 @@ class Karaoke:
 		self.audio_track_index = 1
 		self.audio_track_total = 1
 		self.audio_track_source = "unknown"
+		self._audio_resume_fallback = None
 		self.play_speed = 1
 		self.player_state = {}
 		self.pending_audio_track_index = None

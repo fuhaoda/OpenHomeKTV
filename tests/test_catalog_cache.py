@@ -75,6 +75,23 @@ class CatalogCacheTests(unittest.TestCase):
         self.assertIsNone(result.catalog.scanned_at)
         self.assertFalse(cache.path.exists())
 
+    def test_partial_scan_can_fill_an_empty_snapshot_in_memory(self):
+        other = self.root / 'other'
+        other.mkdir()
+        cache = CatalogCache([self.media, other], self.directory)
+        cache.refresh(None)
+        previous = cache.load()
+        self.assertEqual(previous.songs, ())
+        other.rmdir()
+        found = self.video('song.mp4')
+
+        with self.assertLogs(level='WARNING'):
+            result = cache.refresh(previous)
+
+        self.assertEqual(result.catalog.songs, (found,))
+        self.assertEqual(result.failures, (str(other),))
+        self.assertEqual(cache.load().songs, ())
+
     def test_overlapping_roots_keep_order_and_never_duplicate_cached_songs(self):
         first = self.video('parent.mp4')
         second = self.video('nested/child.mp4')

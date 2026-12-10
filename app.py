@@ -182,6 +182,7 @@ def get_player_template_context(client_lang):
 			"play_speed": s['rate'],
 			"audio_track_index": K.audio_track_index,
 			"audio_track_total": K.audio_track_total,
+			"catalog_status": K.catalog_snapshot()[1],
 		}
 
 
@@ -512,7 +513,7 @@ def render_browse(template_name, use_sort_cookie=False):
 		sort_order='Date' if by_date else 'Alphabetical',
 		sort_order_text=getString2(99 if by_date else 100), letter=letter,
 		title=getString2(98), songs=songs[start_index:start_index + results_per_page],
-		catalog_status=catalog_status,
+		catalog_status=catalog_status, catalog_view='browse',
 	)
 
 
@@ -578,7 +579,8 @@ def info():
 		norm_vol = K.normalize_vol,
 		pikaraoke_version = VERSION,
 		media_paths = K.media_paths,
-		num_of_songs = len(K.available_songs),
+		catalog_status = K.catalog_snapshot()[1],
+		catalog_view = 'info',
 		platform = K.platform,
 		save_delays = bool(K.save_delays)
 	)
@@ -617,7 +619,8 @@ def f_info():
 		norm_vol = K.normalize_vol,
 		pikaraoke_version = VERSION,
 		media_paths = K.media_paths,
-		num_of_songs = len(K.available_songs),
+		catalog_status = K.catalog_snapshot()[1],
+		catalog_view = 'info',
 		platform = K.platform,
 		save_delays = bool(K.save_delays)
 	)
@@ -818,8 +821,7 @@ if __name__ == "__main__":
 	# Configure karaoke process
 	os.K = K = Karaoke(args)
 	signal.signal(signal.SIGTERM, lambda signum, frame: K.stop())
-	if K.song_catalog.scanned_at is None:
-		K.request_catalog_refresh()
+	K.request_catalog_refresh(if_empty=True)
 
 	threading.Thread(target=lambda:app.run(host='0.0.0.0', port=args.port, threaded = True)).start()
 

@@ -1,47 +1,83 @@
+{% set is_browse = catalog_view == 'browse' %}
+{% if not is_browse or catalog_status.refreshing or not catalog_status.song_count or catalog_status.failed_roots %}
+{% set cold_scan = catalog_status.refreshing and not catalog_status.song_count %}
+<div id="catalog-status">
+  {% if not is_browse %}
+  <p data-catalog-total-line {% if cold_scan %}hidden{% endif %}>
+    {{ getString1(197) }}: <strong data-catalog-total>{{ '{:,}'.format(catalog_status.song_count) }}</strong>
+    {% if catalog_view == 'home' %}
+    · <a href="{{ url_for('browse') }}" {% if request.endpoint == 'f_home' %}onclick="event.preventDefault(); switch_pane('{{ url_for('f_browse') }}');"{% endif %}>{{ getString1(98) }}</a>
+    {% endif %}
+  </p>
+  {% endif %}
+  <p class="{% if not catalog_status.refreshing %}has-text-warning{% endif %}" role="status" data-catalog-message
+     {% if not catalog_status.refreshing and catalog_status.song_count and not catalog_status.failed_roots %}hidden{% endif %}>
+    <span data-catalog-state>
+      {%- if catalog_status.refreshing -%}
+        {{ getString1(236 if cold_scan else 237) }}
+      {%- elif catalog_status.failed_roots -%}
+        {{ getString1(238) }}
+      {%- elif not catalog_status.song_count -%}
+        {{ getString1(241) }}
+      {%- endif -%}
+    </span>
+    <span data-catalog-progress {% if not catalog_status.refreshing %}hidden{% endif %}>
+      {{ getString1(240) }} <strong data-catalog-found>{{ '{:,}'.format(catalog_status.songs_found) }}</strong>
+    </span>
+  </p>
+  <a data-catalog-retry href="{{ url_for('refresh') }}"
+     {% if catalog_status.refreshing or (catalog_status.song_count and not catalog_status.failed_roots) %}hidden{% endif %}
+     onclick="if (typeof get_refresh === 'function') { event.preventDefault(); get_refresh(this.href, '{{ url_for('f_browse') }}'); }">{{ getString1(164) }}</a>
+  {% if is_browse %}<a data-catalog-open href="{{ request.full_path }}" hidden>{{ getString1(239) }}</a>{% endif %}
+</div>
 {% if catalog_status.refreshing %}
-<p id="catalog-status" class="has-text-grey" role="status">
-  {{ getString1(237 if catalog_status.song_count else 236) }}
-</p>
 <script>
 (function () {
   const status = document.getElementById('catalog-status');
-  const browseUrl = {{ request.full_path|tojson }};
+  const message = status.querySelector('[data-catalog-message]');
+  const progress = status.querySelector('[data-catalog-progress]');
+  const found = status.querySelector('[data-catalog-found]');
   const inPane = typeof switch_pane === 'function';
+  const sequence = inPane ? paneLoadSeq : null;
   const hadSongs = {{ (catalog_status.song_count > 0)|tojson }};
-  let stopped = false;
-  let timer;
-  function schedule() {
-    if (!stopped && status.isConnected) timer = setTimeout(checkStatus, 2500);
-  }
+  const browse = {{ is_browse|tojson }};
+  function active() { return status.isConnected && (!inPane || sequence === paneLoadSeq); }
+  function schedule() { if (active()) setTimeout(checkStatus, 1500); }
   function checkStatus() {
-    if (stopped || !status.isConnected) return;
+    if (!active()) return;
     fetch({{ url_for('catalog_status')|tojson }})
       .then(function (response) { return response.json(); })
       .then(function (result) {
-        if (stopped || !status.isConnected) return;
+        if (!active()) return;
         if (result.refreshing) {
+          const value = result.songs_found.toLocaleString();
+          if (found.textContent !== value) found.textContent = value;
           schedule();
           return;
         }
-        if (result.failed_roots && hadSongs) {
-          status.classList.replace('has-text-grey', 'has-text-warning');
-          status.textContent = {{ getString1(238)|tojson }};
+        progress.hidden = true;
+        const problem = result.failed_roots || !result.song_count;
+        message.hidden = !problem;
+        message.classList.toggle('has-text-warning', !!problem);
+        status.querySelector('[data-catalog-state]').textContent = result.failed_roots ?
+          {{ getString1(238)|tojson }} : (result.song_count ? '' : {{ getString1(241)|tojson }});
+        status.querySelector('[data-catalog-retry]').hidden = !problem;
+        if (!browse) {
+          status.querySelector('[data-catalog-total]').textContent = result.song_count.toLocaleString();
+          status.querySelector('[data-catalog-total-line]').hidden = false;
           return;
         }
-        const link = document.createElement('a');
-        link.href = browseUrl;
-        link.textContent = {{ getString1(239)|tojson }};
-        if (inPane) {
-          link.addEventListener('click', function (event) {
-            event.preventDefault();
-            switch_pane(browseUrl);
-          });
-        }
+        if (!result.song_count || (result.failed_roots && hadSongs)) return;
         const search = document.getElementById('browse-search-input');
+        const link = status.querySelector('[data-catalog-open]');
         if (hadSongs || (search && (document.activeElement === search || search.value !== search.defaultValue))) {
-          status.replaceChildren(link);
+          link.hidden = false;
+          if (inPane) link.addEventListener('click', function (event) {
+            event.preventDefault();
+            switch_pane(link.href);
+          });
         } else if (inPane) {
-          switch_pane(browseUrl);
+          switch_pane(link.href);
         } else {
           location.reload();
         }
@@ -49,12 +85,7 @@
       .catch(schedule);
   }
   schedule();
-  if (inPane) paneCleanup = function () {
-    stopped = true;
-    clearTimeout(timer);
-  };
 })();
 </script>
-{% elif catalog_status.failed_roots %}
-<p class="has-text-warning" role="status">{{ getString1(238) }}</p>
+{% endif %}
 {% endif %}

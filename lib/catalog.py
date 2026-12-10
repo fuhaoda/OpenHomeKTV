@@ -11,11 +11,11 @@ from lib.media import iter_media_files, media_title
 
 
 class MediaCatalog:
-    def __init__(self, media_paths, *, groups=None, scanned_at=None):
+    def __init__(self, media_paths, *, groups=None, scanned_at=None, on_progress=None):
         self.media_paths = tuple(os.fspath(path) for path in media_paths)
         self.scan_failures = ()
         if groups is None:
-            groups, self.scan_failures = self._scan()
+            groups, self.scan_failures = self._scan(on_progress)
             if self.media_paths and not self.scan_failures:
                 scanned_at = time.time()
         self.scanned_at = scanned_at
@@ -38,12 +38,19 @@ class MediaCatalog:
         self._metadata_lock = threading.RLock()
         self._date_order = None
 
-    def _scan(self):
+    def _scan(self, on_progress):
         groups = []
         seen_directories = set()
         failures = set()
+        songs_found = 0
         for root in self.media_paths:
-            groups.append(list(iter_media_files(root, seen_directories, on_error=lambda: failures.add(root))))
+            group = []
+            for song in iter_media_files(root, seen_directories, on_error=lambda: failures.add(root)):
+                group.append(song)
+                songs_found += 1
+                if on_progress is not None:
+                    on_progress(songs_found)
+            groups.append(group)
         return groups, tuple(root for root in self.media_paths if root in failures)
 
     def select(self, query="", letter=None, by_date=False):

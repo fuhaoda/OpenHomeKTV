@@ -233,7 +233,9 @@ Video duration:
 
 Per page: {per_page} {record_name}
 Search songs
-Scanning the song library…
+Scanning the song library. Please wait…
 Showing available songs while the library is refreshed…
 Some media folders could not be scanned. Check that they are connected, then try Refresh again.
 View the updated song list
+Songs found so far:
+No videos were found. Check the configured media folders and scan again.

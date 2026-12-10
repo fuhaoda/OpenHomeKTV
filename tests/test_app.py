@@ -13,6 +13,7 @@ from werkzeug.wrappers import Response
 import app as application
 from karaoke import Karaoke
 from lib.get_platform import set_language
+from lib.media import iter_media_files
 from lib.vlcclient import PlaybackError
 
 
@@ -184,11 +185,11 @@ class ApplicationTests(unittest.TestCase):
         proceed = threading.Event()
         scan = self.library.catalog_cache.refresh
 
-        def slow_scan(previous):
+        def slow_scan(previous, *, on_progress):
             started.set()
             if not proceed.wait(2):
                 raise TimeoutError('test did not release the scan')
-            return scan(previous)
+            return scan(previous, on_progress=on_progress)
 
         with patch.object(self.library.catalog_cache, 'refresh', side_effect=slow_scan) as refresh:
             try:
@@ -202,17 +203,83 @@ class ApplicationTests(unittest.TestCase):
                 browse = self.client.get('/f_browse')
                 self.assertIn(b'Showing available songs', browse.data)
                 self.assertNotIn(b'new.mpg', browse.data)
-                refresh.assert_called_once_with(old)
+                refresh.assert_called_once_with(old, on_progress=self.library._record_catalog_progress)
             finally:
                 proceed.set()
 
-            deadline = time.monotonic() + 2
-            while self.client.get('/catalog_status').json['refreshing'] and time.monotonic() < deadline:
-                time.sleep(0.01)
-        self.assertFalse(self.client.get('/catalog_status').json['refreshing'])
+            self.wait_for_catalog()
         self.assertIsNot(self.library.song_catalog, old)
         self.assertEqual(len(self.library.available_songs), 6)
         self.assertIn(b'new.mpg', self.client.get('/browse').data)
+
+    def wait_for_catalog(self):
+        deadline = time.monotonic() + 2
+        status = self.client.get('/catalog_status').json
+        while status['refreshing'] and time.monotonic() < deadline:
+            time.sleep(0.01)
+            status = self.client.get('/catalog_status').json
+        self.assertFalse(status['refreshing'])
+        return status
+
+    def test_first_scan_reports_found_count_then_uses_saved_songs_on_startup(self):
+        cache_dir = self.root / '.fresh-cache'
+        self.library.initialize_catalog(cache_dir=cache_dir)
+        found_one = threading.Event()
+        proceed = threading.Event()
+
+        def slow_walk(*args, **kwargs):
+            files = iter_media_files(*args, **kwargs)
+            yield next(files)
+            found_one.set()
+            if not proceed.wait(2):
+                raise TimeoutError('test did not release the scan')
+            yield from files
+
+        with patch('lib.catalog.iter_media_files', side_effect=slow_walk) as walk:
+            self.library.request_catalog_refresh(if_empty=True)
+            try:
+                self.assertTrue(found_one.wait(1))
+                self.library.request_catalog_refresh(if_empty=True)
+                status = self.client.get('/catalog_status').json
+                self.assertTrue(status['refreshing'])
+                self.assertEqual(status['song_count'], 0)
+                self.assertEqual(status['songs_found'], 1)
+                for route in ('/home', '/f_home', '/info', '/f_info', '/browse', '/f_browse'):
+                    with self.subTest(route=route):
+                        markup = self.client.get(route).data
+                        self.assertIn(b'Scanning the song library. Please wait', markup)
+                        self.assertIn(b'data-catalog-found>1<', markup)
+                self.assertEqual(walk.call_count, 1)
+            finally:
+                proceed.set()
+            self.assertEqual(self.wait_for_catalog()['song_count'], 5)
+
+        self.assertIn(b'data-catalog-total>5<', self.client.get('/f_info').data)
+        self.library.initialize_catalog(cache_dir=cache_dir)
+        with patch.object(self.library.catalog_cache, 'refresh') as refresh:
+            self.library.request_catalog_refresh(if_empty=True)
+            refresh.assert_not_called()
+            status = self.client.get('/catalog_status').json
+            self.assertFalse(status['refreshing'])
+            self.assertEqual(status['song_count'], 5)
+
+    def test_saved_empty_catalog_retries_at_startup_then_shows_manual_rescan(self):
+        empty = self.root / 'empty'
+        empty.mkdir()
+        cache_dir = self.root / '.empty-cache'
+        self.library.media_paths = [str(empty)]
+        self.library.initialize_catalog(cache_dir=cache_dir)
+        self.library.catalog_cache.refresh(None)
+        self.library.initialize_catalog(cache_dir=cache_dir)
+        self.assertIsNotNone(self.library.song_catalog.scanned_at)
+        with patch.object(self.library.catalog_cache, 'refresh', wraps=self.library.catalog_cache.refresh) as refresh:
+            self.library.request_catalog_refresh(if_empty=True)
+            self.assertEqual(self.wait_for_catalog()['song_count'], 0)
+            for route in ('/f_home', '/f_info', '/f_browse'):
+                markup = self.client.get(route).data
+                self.assertIn(b'No videos were found', markup)
+                self.assertIn(b'data-catalog-retry href="/refresh"', markup)
+            self.assertEqual(refresh.call_count, 1)
 
     def test_slow_initial_delay_read_does_not_block_browse_or_override_user_choice(self):
         self.library._initial_delays_ready = threading.Event()

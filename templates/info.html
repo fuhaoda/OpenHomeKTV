@@ -389,13 +389,13 @@ select:-moz-focusring {
 
 <h1>{{getString1(182)}}</h1>
 <ul>
+  <li>{% include '_catalog_status.html' %}</li>
   <li>{{getString1(196)}}:</li>
   <ul>
     {% for path in media_paths %}
       <li>{{ path }}</li>
     {% endfor %}
   </ul>
-  <li>{{getString1(197)}}: {{ num_of_songs }}</li>
   <li>{{getString1(144)}}: {{ ostype }}</li>
   <li>CPU: {{ cpu }}</li>
   <li>{{getString1(145)}}: {{ disk }}</li>

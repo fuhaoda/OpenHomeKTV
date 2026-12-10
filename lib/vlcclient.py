@@ -99,6 +99,7 @@ class VLCClient:
 			"--no-mouse-events",
 			"--video-on-top",
 			"--volume-save",
+			"--stats",
 			"--no-video-title",
 			"--no-loop",
 			"--no-repeat",
